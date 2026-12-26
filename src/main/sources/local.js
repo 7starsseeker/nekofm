@@ -13,12 +13,15 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
 
 const { readTextFile } = require('../../core/text-file');
 
 const AUDIO_EXT = new Set(['.mp3', '.flac', '.m4a', '.aac', '.wav', '.ogg', '.opus', '.wma', '.ape', '.mp4']);
 const LRC_EXT = new Set(['.lrc']);
+const META_INDEX_VERSION = 1;
+const COVER_EXTS = ['.jpg', '.png', '.webp', '.gif', '.bmp'];
 
 function run(cmd, args, timeout = 15000) {
   return new Promise((resolve) => {
@@ -26,6 +29,136 @@ function run(cmd, args, timeout = 15000) {
       resolve({ ok: !err, out: stdout || '', err: err ? String(err.message) : '' });
     });
   });
+}
+
+/** 二进制输出版（抽内嵌封面用；普通 run 把 stdout 当 utf8 会毁掉图片字节） */
+function runBuffer(cmd, args, timeout = 15000) {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { timeout, maxBuffer: 16 * 1024 * 1024, encoding: 'buffer', windowsHide: true }, (err, stdout) => {
+      resolve({ ok: !err, out: stdout || Buffer.alloc(0), err: err ? String(err.message) : '' });
+    });
+  });
+}
+
+/** 标签值规范化：去 NUL、去首尾空白；数组值用 ` / ` 连接（ffprobe 少数多值标签） */
+function cleanTagValue(v) {
+  if (v == null) return '';
+  if (Array.isArray(v)) return v.map(cleanTagValue).filter(Boolean).join(' / ');
+  return String(v).replace(/\u0000/g, '').trim();
+}
+
+/** 在 tags 对象里按候选键（大小写不敏感）取第一个非空标签 */
+function pickTag(tags, keys) {
+  if (!tags || typeof tags !== 'object') return '';
+  const lower = new Map();
+  for (const [k, v] of Object.entries(tags)) {
+    const kk = String(k).toLowerCase();
+    const val = cleanTagValue(v);
+    if (val && !lower.has(kk)) lower.set(kk, val);
+  }
+  for (const k of keys) {
+    const v = lower.get(k);
+    if (v) return v;
+  }
+  return '';
+}
+
+function toNumber(v) {
+  const n = Number.parseFloat(String(v == null ? '' : v).replace(',', '.'));
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * 解析 ffprobe JSON（纯函数，不碰磁盘/进程，便于 node:test 直接喂样例）。
+ * 保留旧版 track 的全部字段；新增字段只在有标签/流信息时填真值，缺失就诚实地给空/0。
+ * `metaSource` / `missingFields` 说明哪些字段来自内嵌标签、哪些用了回退、哪些缺失。
+ */
+function parseProbeResult(json, file) {
+  if (!json || typeof json !== 'object') return null;
+  const fmt = json.format || json.format_format || {};
+  let tags = fmt.tags || fmt.format_tags || {};
+  const streams = Array.isArray(json.streams) ? json.streams : [];
+  const audio = streams.find((s) => s && s.codec_type === 'audio') || {};
+  // 有些容器把标签放在音频流上（format 没有）—— format 优先，流标签兜底
+  if (!tags || !Object.keys(tags).length) tags = audio.tags || audio.stream_tags || tags || {};
+  const streamTags = audio.tags || audio.stream_tags || {};
+  const pick = (keys) => pickTag(tags, keys) || pickTag(streamTags, keys);
+
+  const titleTag = pick(['title']);
+  const artistTag = pick(['artist']);
+  const albumTag = pick(['album']);
+  const base = path.basename(file, path.extname(file));
+  const title = titleTag || base;
+  const hasEmbeddedCover = streams.some((s) => s && s.codec_type === 'video'
+    && s.disposition && (Number(s.disposition.attached_pic) === 1 || s.disposition.attached_pic === true));
+  const fields = {
+    albumArtist: pick(['album_artist', 'albumartist', 'album artist']),
+    genre: pick(['genre']),
+    year: pick(['year', 'date', 'original_year', 'originaldate']),
+    track: pick(['track', 'tracknumber', 'track_number']),
+    disc: pick(['disc', 'discnumber', 'disc_number']),
+    composer: pick(['composer']),
+    comment: pick(['comment', 'description']),
+  };
+  const missingFields = [];
+  if (!titleTag) missingFields.push('title');
+  if (!artistTag) missingFields.push('artist');
+  if (!albumTag) missingFields.push('album');
+  for (const k of Object.keys(fields)) if (!fields[k]) missingFields.push(k);
+  return {
+    source: 'local',
+    id: file,
+    file,
+    name: title,
+    title,
+    artists: artistTag ? [artistTag] : [],
+    artistText: artistTag || '未知艺术家',
+    album: albumTag || '',
+    duration: toNumber(fmt.duration) || toNumber(audio.duration) || 0,
+    ...fields,
+    bitrate: Math.round(toNumber(fmt.bit_rate) || toNumber(audio.bit_rate) || 0),
+    sampleRate: Math.round(toNumber(audio.sample_rate) || 0),
+    channels: Math.round(toNumber(audio.channels) || 0),
+    codec: cleanTagValue(audio.codec_name) || cleanTagValue(fmt.format_name),
+    hasEmbeddedCover,
+    metaSource: {
+      title: titleTag ? 'tags' : 'filename',
+      artist: artistTag ? 'tags' : 'fallback',
+      album: albumTag ? 'tags' : 'missing',
+    },
+    missingFields,
+  };
+}
+
+/** ffprobe 参数：format + 音频流 + 两处 tags（不再只读 format 的 3 个标签） */
+function probeArgs(file) {
+  return [
+    '-v', 'error', '-show_entries',
+    'format=duration,format_name,bit_rate:format_tags:stream=index,codec_type,codec_name,sample_rate,channels,channel_layout,bit_rate,duration:stream_tags:stream_disposition=attached_pic',
+    '-of', 'json', file,
+  ];
+}
+
+/** 按真实字节魔数识别图片；返回 {ext, mime} 或 null（不信任扩展名） */
+function sniffImage(buf) {
+  if (!Buffer.isBuffer(buf)) return null;
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return { ext: '.jpg', mime: 'image/jpeg' };
+  if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return { ext: '.png', mime: 'image/png' };
+  if (buf.length >= 6) {
+    const sig = buf.toString('latin1', 0, 6);
+    if (sig === 'GIF87a' || sig === 'GIF89a') return { ext: '.gif', mime: 'image/gif' };
+  }
+  if (buf.length >= 12 && buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return { ext: '.webp', mime: 'image/webp' };
+  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) return { ext: '.bmp', mime: 'image/bmp' };
+  return null;
+}
+
+/** 封面缓存基名：路径哈希 + 文件戳（size + mtimeMs），替换同名文件后不会命中旧图 */
+function coverCacheBase(file, st) {
+  if (!file || !st) return '';
+  const pathHash = crypto.createHash('sha1').update(String(file)).digest('hex').slice(0, 16);
+  const contentSig = crypto.createHash('sha1').update(`${file}|${st.size}|${st.mtimeMs}`).digest('hex').slice(0, 12);
+  return `cover-${pathHash}-${contentSig}`;
 }
 
 class LocalLibrary {
@@ -41,7 +174,16 @@ class LocalLibrary {
     this.log = opts.log || (() => {});
     this.tracks = [];
     this.index = new Map(); // 小写文件名/标题 → track
+    /** 是否至少完成过一次扫描（用于区分“曲库为空”与“还没扫描”，避免误判封面为孤儿） */
+    this.scanned = false;
     this._coverCache = new Map(); // 音频绝对路径 → 封面绝对路径
+    this._coverCacheMeta = new Map(); // 音频绝对路径 → 文件戳（size:mtimeMs），用于失效
+    /** 扫描/探测问题（只读诊断读取；不再静默吞掉失败） */
+    this.issues = [];
+    /** ffprobe 元数据索引（派生数据，落盘在 data/index/local-library.json，不在 config.json） */
+    this._metaLoaded = false;
+    this._metaDirty = false;
+    this._metaIndex = { version: META_INDEX_VERSION, entries: {} };
     /**
      * 用户用「打开文件」显式加进来的散装文件（不在任何曲库目录里）。
      * 单独记着有两个用处：
@@ -88,14 +230,16 @@ class LocalLibrary {
   // ---------------------------------------------------------------- 扫描
   async scan({ force = false } = {}) {
     if (!force && this.tracks.length) return this.tracks;
+    this.issues = [];
     const files = [];
-    for (const dir of this.dirs) this._walk(dir, files);
+    const seen = new Set();
+    for (const dir of this.dirs) this._walk(dir, files, 0, seen);
     this.log(`[local] 发现 ${files.length} 个音频文件`);
 
     const out = [];
     for (const file of files) {
-      const t = await this.probe(file);
-      if (t) out.push(t);
+      const r = await this._probeWithIssue(file, { force });
+      if (r) out.push(r.song);
     }
     out.sort((a, b) => a.title.localeCompare(b.title, 'zh'));
 
@@ -104,52 +248,135 @@ class LocalLibrary {
     for (const p of this.extraFiles) {
       if (out.some((t) => t.file === p)) continue;
       if (!fs.existsSync(p)) { this.extraFiles.delete(p); continue; }
-      const t = await this.probe(p);
-      if (t) { t.openedAdhoc = true; out.push(t); }
+      const r = await this._probeWithIssue(p, { force });
+      if (r) { r.song.openedAdhoc = true; out.push(r.song); }
     }
     out.sort((a, b) => a.title.localeCompare(b.title, 'zh'));
 
     this.tracks = out;
     this._reindex();
+    this._saveMetaIndex();
+    this.scanned = true;
     return out;
   }
 
-  _walk(dir, acc, depth = 0) {
-    if (depth > 8) return;
+  _addIssue(kind, data = {}) {
+    if (this.issues.length >= 1000) return;
+    this.issues.push({ kind, at: new Date().toISOString(), ...data });
+  }
+
+  _walk(dir, acc, depth = 0, seen = null) {
+    if (depth > 8) {
+      this._addIssue('scan_skipped', { path: dir, msg: '目录层级超过 8 层，已跳过' });
+      return;
+    }
     let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) {
+      this._addIssue('unreadable_dir', { path: dir, msg: e.code || e.message });
+      return;
+    }
     for (const e of entries) {
       const full = path.join(dir, e.name);
-      if (e.isDirectory()) this._walk(full, acc, depth + 1);
-      else if (AUDIO_EXT.has(path.extname(e.name).toLowerCase())) acc.push(full);
+      if (e.isDirectory()) this._walk(full, acc, depth + 1, seen);
+      else if (AUDIO_EXT.has(path.extname(e.name).toLowerCase())) {
+        // 重叠目录根（D:\Music 与 D:\Music\Sub）会让同一个文件被走两次：按规范化路径去重
+        if (seen) {
+          const k = this._metaKey(full);
+          if (seen.has(k)) continue;
+          seen.add(k);
+        }
+        acc.push(full);
+      }
     }
   }
 
-  async probe(file) {
-    const r = await run(this.ffprobe, [
-      '-v', 'error', '-show_entries', 'format=duration:format_tags=title,artist,album',
-      '-of', 'json', file,
-    ]);
-    if (!r.ok) return null;
-    let j;
-    try { j = JSON.parse(r.out); } catch { return null; }
-    const fmt = j.format || {};
-    // 注意：ffprobe 输出的键是 `format.tags`，**不是** `format.format_tags`
-    // （命令行里的 `format_tags=` 只是取值语法，不体现在 JSON 键名上）
-    const tags = fmt.tags || fmt.format_tags || {};
-    const base = path.basename(file, path.extname(file));
-    return {
-      source: 'local',
-      id: file,
-      file,
-      name: tags.title || base,
-      title: tags.title || base,
-      artists: tags.artist ? [tags.artist] : [],
-      artistText: tags.artist || '未知艺术家',
-      album: tags.album || '',
-      duration: parseFloat(fmt.duration) || 0,
-    };
+  _metaKey(file) {
+    const abs = path.resolve(file);
+    return process.platform === 'win32' ? abs.toLowerCase() : abs;
   }
+
+  _loadMetaIndex() {
+    if (this._metaLoaded) return;
+    this._metaLoaded = true;
+    if (!this.cacheFile) return;
+    try {
+      const j = JSON.parse(fs.readFileSync(this.cacheFile, 'utf8'));
+      if (j && j.version === META_INDEX_VERSION && j.entries && typeof j.entries === 'object') {
+        this._metaIndex = { version: META_INDEX_VERSION, entries: j.entries };
+      }
+    } catch (e) {
+      // 索引不存在是首次扫描的正常情况；存在但坏了就记一笔并重建，不阻止扫描
+      if (e && e.code !== 'ENOENT') this._addIssue('metadata_index_unreadable', { path: this.cacheFile, msg: e.code || e.message });
+    }
+  }
+
+  _saveMetaIndex() {
+    if (!this.cacheFile || !this._metaDirty) return;
+    try {
+      fs.mkdirSync(path.dirname(this.cacheFile), { recursive: true });
+      const tmp = `${this.cacheFile}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify({ version: META_INDEX_VERSION, savedAt: new Date().toISOString(), entries: this._metaIndex.entries }));
+      fs.renameSync(tmp, this.cacheFile);
+      this._metaDirty = false;
+    } catch (e) {
+      this.log(`[local] 写元数据索引失败（不影响本次扫描）：${e.message}`);
+    }
+  }
+
+  async probe(file, opts = {}) {
+    const r = await this._probeWithIssue(file, opts);
+    this._saveMetaIndex();
+    return r ? r.song : null;
+  }
+
+  /**
+   * 探测一首歌：mtime+size 与索引一致 → 直接复用（不启 ffprobe）；force/变更 → 重探。
+   * 失败不再静默：写进 this.issues，scan 后 tracks 里没有它但诊断能报出原因。
+   */
+  async _probeWithIssue(file, { force = false } = {}) {
+    this._loadMetaIndex();
+    let st;
+    try {
+      st = fs.statSync(file);
+      if (!st.isFile()) {
+        this._addIssue('probe_failed', { file, msg: '不是常规文件' });
+        return null;
+      }
+    } catch (e) {
+      this._addIssue('probe_failed', { file, msg: `无法读取文件信息：${e.code || e.message}` });
+      return null;
+    }
+    const key = this._metaKey(file);
+    const rec = this._metaIndex.entries[key];
+    if (!force && rec && rec.song && rec.size === st.size && rec.mtimeMs === st.mtimeMs) {
+      return { song: { ...rec.song, file, id: file }, fromCache: true };
+    }
+    const r = await run(this.ffprobe, probeArgs(file), 20000);
+    if (!r.ok) {
+      const missing = /ENOENT|not recognized|不是内部或外部命令|找不到/i.test(r.err || '');
+      this._addIssue(missing ? 'ffprobe_missing' : 'probe_failed', {
+        file, msg: missing ? '找不到 ffprobe（请检查是否安装/在 PATH 中）' : (r.err || 'ffprobe 失败').slice(0, 300),
+      });
+      if (rec) { delete this._metaIndex.entries[key]; this._metaDirty = true; }
+      return null;
+    }
+    let j;
+    try { j = JSON.parse(r.out); } catch {
+      this._addIssue('probe_failed', { file, msg: 'ffprobe 输出不是合法 JSON' });
+      if (rec) { delete this._metaIndex.entries[key]; this._metaDirty = true; }
+      return null;
+    }
+    const song = parseProbeResult(j, file);
+    if (!song) {
+      this._addIssue('probe_failed', { file, msg: 'ffprobe 没有返回可解析的 format' });
+      if (rec) { delete this._metaIndex.entries[key]; this._metaDirty = true; }
+      return null;
+    }
+    this._metaIndex.entries[key] = { mtimeMs: st.mtimeMs, size: st.size, probedAt: new Date().toISOString(), song: JSON.parse(JSON.stringify(song)) };
+    this._metaDirty = true;
+    return { song, fromCache: false };
+  }
+
 
   /** 关键词搜索（文件名/标题/艺术家，忽略大小写与空格） */
   search(keyword, limit = 20) {
@@ -345,6 +572,7 @@ class LocalLibrary {
       this.extraFiles.add(p);
       added.push(t);
     }
+    this._saveMetaIndex();
     if (added.length) this.log(`[local] 已加入 ${added.length} 个本地文件`);
     return { added, skipped };
   }
@@ -376,13 +604,46 @@ class LocalLibrary {
    */
   coverFileFor(file) {
     if (!file) return null;
-    if (this._coverCache.has(file)) return this._coverCache.get(file);
+    const st = this._coverStamp(file);
+    if (!st) return null;
+    const stamp = `${st.size}:${st.mtimeMs}`;
+    if (this._coverCache.has(file)) {
+      const hit = this._coverCache.get(file);
+      if (this._coverCacheMeta.get(file) === stamp && hit && fs.existsSync(hit)) return hit;
+      // 源文件被替换 / 侧车被删：旧命中作废，重新解析
+      this._coverCache.delete(file);
+      this._coverCacheMeta.delete(file);
+    }
     const found = this._findSidecarCover(file);
     if (found) {
       this._coverCache.set(file, found);
+      this._coverCacheMeta.set(file, stamp);
       // 侧车封面也要进白名单（见 extraCovers 的注释：封面接口与音频接口同一份白名单）
       this.extraCovers.add(found);
       return found;
+    }
+    const embedded = this._cachedEmbeddedCover(file, st);
+    if (embedded) {
+      this._coverCache.set(file, embedded);
+      this._coverCacheMeta.set(file, stamp);
+      return embedded;
+    }
+    return null;
+  }
+
+  _coverStamp(file) {
+    try {
+      const st = fs.statSync(file);
+      return st.isFile() ? st : null;
+    } catch { return null; }
+  }
+
+  _cachedEmbeddedCover(file, st) {
+    if (!this.coverDir || !st) return null;
+    const base = coverCacheBase(file, st);
+    for (const ext of COVER_EXTS) {
+      const cand = path.join(this.coverDir, base + ext);
+      try { if (fs.statSync(cand).isFile() && fs.statSync(cand).size > 0) return cand; } catch { /* 下一扩展名 */ }
     }
     return null;
   }
@@ -412,34 +673,47 @@ class LocalLibrary {
    * @returns {Promise<string|null>} 可直接给 <img src> 用的本地绝对路径
    */
   async prepareCover(file) {
-    const side = this.coverFileFor(file);
-    if (side) return side;
-
-    const cached = this._embeddedCoverPath(file);
-    if (fs.existsSync(cached)) { this._coverCache.set(file, cached); return cached; }
-
-    if (!this.coverDir) return null;
+    const cachedHit = this.coverFileFor(file);
+    if (cachedHit) return cachedHit;
+    const st = this._coverStamp(file);
+    if (!st || !this.coverDir) return null;
     try {
       fs.mkdirSync(this.coverDir, { recursive: true });
     } catch { return null; }
 
-    // `-vn -c:v copy` 对多数容器可用；失败就说明没有内嵌封面，属正常
-    const r = await run(this.ffmpeg, [
-      '-v', 'error', '-y', '-i', file, '-an', '-vcodec', 'copy', cached,
+    // 输出到 stdout 再按魔数嗅探，不把嵌入的任意字节当成 .jpg 落地；只取首帧。
+    const r = await runBuffer(this.ffmpeg, [
+      '-v', 'error', '-i', file, '-an', '-map', '0:v:0', '-frames:v', '1',
+      '-c:v', 'copy', '-f', 'image2pipe', 'pipe:1',
     ], 20000);
-    if (r.ok && fs.existsSync(cached) && fs.statSync(cached).size > 512) {
-      this._coverCache.set(file, cached);
-      this.log('[local] 已抽取内嵌封面:', path.basename(cached));
-      return cached;
+    const kind = r.ok ? sniffImage(r.out) : null;
+    // 只信魔数：纯色小封面（如单色 PNG）压缩后可能只有几百字节，不能按体积武断丢弃。
+    if (!kind || !r.out || r.out.length < 8) return null;
+    const now = this._coverStamp(file);
+    // 抽取期间源文件被替换：丢弃这次结果，下一次调用按新指纹重新抽
+    if (!now || now.size !== st.size || now.mtimeMs !== st.mtimeMs) return null;
+    const stamp = `${st.size}:${st.mtimeMs}`;
+    const cached = path.join(this.coverDir, `${coverCacheBase(file, st)}${kind.ext}`);
+    const tmp = `${cached}.tmp-${process.pid}`;
+    try {
+      fs.writeFileSync(tmp, r.out);
+      fs.renameSync(tmp, cached);
+    } catch {
+      try { fs.unlinkSync(tmp); } catch { /* 忽略 */ }
+      return null;
     }
-    try { if (fs.existsSync(cached)) fs.unlinkSync(cached); } catch { /* 忽略 */ }
-    return null;
+    this._coverCache.set(file, cached);
+    this._coverCacheMeta.set(file, stamp);
+    this.log('[local] 已抽取内嵌封面:', path.basename(cached));
+    return cached;
   }
 
+  /** 兼容旧调用：返回当前源文件指纹对应的内嵌封面缓存路径（不保证已存在）。 */
   _embeddedCoverPath(file) {
-    const h = require('node:crypto').createHash('sha1').update(file).digest('hex').slice(0, 16);
-    return path.join(this.coverDir || os.tmpdir(), `cover-${h}.jpg`);
+    const st = this._coverStamp(file);
+    if (!st || !this.coverDir) return '';
+    return path.join(this.coverDir, `${coverCacheBase(file, st)}.jpg`);
   }
 }
 
-module.exports = { LocalLibrary, AUDIO_EXT };
+module.exports = { LocalLibrary, AUDIO_EXT, COVER_EXTS, parseProbeResult, probeArgs, sniffImage, coverCacheBase };

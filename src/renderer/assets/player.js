@@ -101,8 +101,12 @@
    *     access restrictions"，测到的电平恒为 0；加了之后实测读得到（-30.7 dBFS）。
    *
    * 增益链路：source ─┬─→ analyser（测**增益前**的节目电平）
-   *                   └─→ agcGain（动态音量写这里）→ volGain（用户音量写这里）
-   *                       → muteGain（静音写这里）→ destination
+   *                   └─→ agcGain（动态音量写这里）→ EQ×5（音效，见 audio-fx.js）
+   *                       → loudGain（本地曲静态响度）→ fadeGain（淡入淡出，见 audio-fx.js）
+   *                       → volGain（用户音量写这里）→ muteGain（静音写这里）→ destination
+   *   · EQ 排在 AGC **之后**：动态音量只拉"源"电平，均衡器再塑形，不会被 AGC 当成源电平补偿。
+   *   · fadeGain / loudGain 都是独立节点：不写 agcGain / volGain / muteGain，
+   *     暂停淡出、切歌淡入互不干扰音量、静音和动态音量的读数。
    *   · 测增益**前**的电平：否则增益一动电平就跟着动、增益再变 —— 自我循环。
    *   · 静音用独立的 GainNode 而不是 `audio.muted`：engine 一直在发 mute 事件，
    *     但播放核心以前**根本没有处理它**（"静音"实际上一直是坏的，只有图标在变）。
@@ -122,6 +126,13 @@
   const AGC_REPORT_MS = 500;                  // 电平回传频率（2Hz）
   const WIN_FRAMES = Math.round(400 / AGC_TICK_MS);   // 400ms 测量窗
   let ctx = null, srcNode = null, analyser = null, agcGain = null, volGain = null, muteGain = null;
+  // 声音处理（音效）：纯函数与默认值在 /assets/ui/audio-fx.js（NekoAudioFx）
+  const AFX = window.NekoAudioFx || null;
+  let loudGain = null, fadeGain = null;
+  let eqNodes = [];
+  S.audioFx = AFX ? AFX.normalizeAudioFx(null) : null;
+  S.currentTrack = null;
+  S.loudness = null;
   let buf = null;
   let agc = null;
   let agcOn = false;
@@ -151,23 +162,196 @@
       agcGain = ctx.createGain();
       volGain = ctx.createGain();
       muteGain = ctx.createGain();
+      loudGain = ctx.createGain();
+      fadeGain = ctx.createGain();
+      loudGain.gain.value = 1;
+      fadeGain.gain.value = 1;
       agcGain.gain.value = 1;
       volGain.gain.value = S.volume;
       muteGain.gain.value = S.muted ? 0 : 1;
       srcNode.connect(analyser);
       srcNode.connect(agcGain);
-      agcGain.connect(volGain);
+      // EQ 段（5 个 BiquadFilter 常驻串联；关闭时只把各段增益写 0 dB，不改接线）
+      eqNodes = [];
+      if (AFX) {
+        AFX.BANDS.forEach((b) => {
+          const f = ctx.createBiquadFilter();
+          f.type = b.type;
+          f.frequency.value = b.freq;
+          if (b.q) f.Q.value = b.q;
+          f.gain.value = 0;
+          eqNodes.push(f);
+        });
+      }
+      let tail = agcGain;
+      eqNodes.forEach((n) => { tail.connect(n); tail = n; });
+      tail.connect(loudGain);
+      loudGain.connect(fadeGain);
+      fadeGain.connect(volGain);
       volGain.connect(muteGain);
       muteGain.connect(ctx.destination);
       audio.volume = 1;                       // 音量改由图负责，element 永远满幅
       buf = new Float32Array(analyser.fftSize);
       agc = NekoAutoGain.create({ targetDb: S.autoGain.targetDb });
+      applyAudioFx(S.audioFx, true);
       return true;
     } catch (e) {
       ctx = null; analyser = null; agcGain = null; volGain = null; muteGain = null;
+      loudGain = null; fadeGain = null; eqNodes = [];
       el.kErr.textContent = '音频图创建失败（动态音量与静音不可用）：' + e.message;
       return false;
     }
+  }
+
+  // ======================================================== 声音处理：均衡 / 响度 / 淡入淡出
+  // 纯规则都在 audio-fx.js；这里只把算出来的值写进节点。配置存在 config.player.audioFx。
+  /**
+   * 应用一份 audioFx 配置（幂等：轮询拿到的同一份配置不会反复写 AudioParam）。
+   * immediate=true 时（首次建图）直接 setValueAtTime，否则 setTargetAtTime 平滑过渡。
+   */
+  function applyAudioFx(cfg, immediate) {
+    if (!AFX) return;
+    const next = AFX.normalizeAudioFx(cfg);
+    const sig = JSON.stringify(next);
+    if (!immediate && S.audioFx && S._afxSig === sig) return;
+    const prev = S.audioFx;
+    S.audioFx = next;
+    S._afxSig = sig;
+    if (ctx && eqNodes.length) {
+      const params = AFX.eqParams(next.eq);
+      eqNodes.forEach((node, i) => {
+        const g = params[i] ? params[i].gainDb : 0;
+        try {
+          if (immediate) { node.gain.cancelScheduledValues(ctx.currentTime); node.gain.setValueAtTime(g, ctx.currentTime); }
+          else node.gain.setTargetAtTime(g, ctx.currentTime, 0.03);
+        } catch { /* 旧内核无 cancelScheduledValues 时 setTarget 已足够 */ }
+      });
+    }
+    // 响度开关变化：立刻按当前曲目重算（切曲时会在 play() 里再算一次）
+    if (!prev || prev.loudness.enabled !== next.loudness.enabled) recomputeLoudness(!immediate);
+    paintAudioFxDebug();
+  }
+
+  /** 按"当前正在播放的那一首"重算静态响度增益，写进独立 loudGain，不碰 AGC / volGain。 */
+  function recomputeLoudness(useTarget) {
+    if (!AFX) return;
+    const res = AFX.loudnessForTrack(S.currentTrack, S.audioFx && S.audioFx.loudness);
+    S.loudness = res;
+    if (loudGain && ctx) {
+      const lin = res.applied ? Math.pow(10, res.gainDb / 20) : 1;
+      try {
+        if (useTarget) loudGain.gain.setTargetAtTime(lin, ctx.currentTime, 0.03);
+        else { loudGain.gain.cancelScheduledValues(ctx.currentTime); loudGain.gain.setValueAtTime(lin, ctx.currentTime); }
+      } catch { /* 忽略 */ }
+    }
+    paintAudioFxDebug();
+  }
+
+  function paintAudioFxDebug() {
+    window.__nekoAudioFxDebug = {
+      config: S.audioFx,
+      loudness: S.loudness,
+      currentTrack: S.currentTrack ? { name: S.currentTrack.name, source: S.currentTrack.source } : null,
+      fadeGain: fadeGain && ctx ? fadeGain.gain.value : null,
+      loudGain: loudGain && ctx ? loudGain.gain.value : null,
+      eqGains: eqNodes.map((n) => n.gain.value),
+      fadeToken: fadeGuard ? fadeGuard.current() : 0,
+      pendingPause: !!fadeTimer,
+      graph: { ctx: ctx ? ctx.state : 'none', src: !!srcNode, analyser: !!analyser, agc: !!agcGain, eq: eqNodes.length, loud: !!loudGain, fade: !!fadeGain, vol: !!volGain, mute: !!muteGain },
+      chain: 'source->analyser | source->agcGain->EQx5->loudGain->fadeGain->volGain->muteGain->destination',
+      gapless: 'single-audio rapid handoff (not sample-accurate gapless)',
+      playSeq,
+    };
+  }
+
+  // --------------------------------------------------------------- 淡入淡出
+  /**
+   * 淡入淡出代际守卫（audio-fx.js 的 createTokenGuard）。
+   * 每次 play / pause / resume / stop 都 bump；延迟动作（淡出结束后的 audio.pause、
+   * 'playing' 事件里的淡入）先捕获 token，执行时 token 已过期就放弃。
+   * 结果：上一首的淡出计时器绝不会暂停新曲；切歌/抢占只做增益包络，不等待、不延迟。
+   */
+  const fadeGuard = AFX ? AFX.createTokenGuard() : null;
+  let fadeTimer = null;
+  let pendingFadeIn = null;      // {token, ms}：等 'playing' 事件进来时再做 0→1 淡入
+
+  function clearFadeTimer() {
+    if (fadeTimer) { clearTimeout(fadeTimer); fadeTimer = null; }
+  }
+
+  /** 取消已排程的增益自动化、清掉等待中的淡入与淡出计时器，并 bump 出新 token。 */
+  function abortFade() {
+    clearFadeTimer();
+    pendingFadeIn = null;
+    if (fadeGain && ctx) { try { fadeGain.gain.cancelScheduledValues(ctx.currentTime); } catch { /* 忽略 */ } }
+    return fadeGuard ? fadeGuard.bump() : 0;
+  }
+
+  function setFadeNow(v) {
+    if (fadeGain && ctx) {
+      try {
+        fadeGain.gain.cancelScheduledValues(ctx.currentTime);
+        fadeGain.gain.setValueAtTime(v, ctx.currentTime);
+      } catch { /* 忽略 */ }
+    }
+  }
+
+  /** 从当前实际增益线性过渡到 target（ms<=0 直接跳变）。 */
+  function rampFadeTo(target, ms) {
+    if (!fadeGain || !ctx) return;
+    const now = ctx.currentTime;
+    if (!(ms > 0)) { setFadeNow(target); return; }
+    const cur = fadeGain.gain.value;
+    try {
+      fadeGain.gain.cancelScheduledValues(now);
+      fadeGain.gain.setValueAtTime(cur, now);
+      fadeGain.gain.linearRampToValueAtTime(target, now + ms / 1000);
+    } catch { /* 忽略 */ }
+  }
+
+  /** 暂停：先淡出再 audio.pause()；淡出期间来新 play / resume / stop 会被 token 作废。 */
+  function pauseWithFade() {
+    if (audio.paused) return;
+    if (!AFX || !fadeGain || !ctx) { try { audio.pause(); } catch { /* 忽略 */ } return; }
+    const token = abortFade();
+    const pol = AFX.fadePolicy('pause', { fade: S.audioFx && S.audioFx.fade });
+    if (!pol.ramp) { try { audio.pause(); } catch { /* 忽略 */ } return; }
+    rampFadeTo(0, pol.ms);
+    fadeTimer = setTimeout(() => {
+      fadeTimer = null;
+      if (!fadeGuard.isCurrent(token)) return;       // 已被 play / resume / stop 取代
+      try { if (!audio.paused) audio.pause(); } catch { /* 忽略 */ }
+    }, pol.ms + 15);
+  }
+
+  /** 恢复播放：若之前是淡出暂停，gain 此刻为 0，从当前值淡入到 1。 */
+  function resumeWithFade() {
+    if (!AFX || !fadeGain || !ctx) { audio.play().catch(() => {}); return; }
+    abortFade();
+    const pol = AFX.fadePolicy('resume', { fade: S.audioFx && S.audioFx.fade });
+    if (pol.ramp) rampFadeTo(1, pol.ms); else setFadeNow(1);
+    audio.play().catch(() => {});
+  }
+
+  /**
+   * 从 config.player.audioFx 拉取声音处理设置（控制台「设置 → 声音处理」写入）。
+   * 为什么轮询：控制台与播放核心是两个渲染进程，没有直接通道；主进程目前不广播
+   * player.audioFx 变更，所以这里每 2s 读一次 getConfig。幂等比对（applyAudioFx），
+   * 配置没变时不写 AudioParam。主进程若日后广播 config 事件，可删掉这段轮询。
+   */
+  async function pullAudioFx() {
+    if (!AFX) return;
+    try {
+      const r = await fetch('/api/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'getConfig' }),
+      });
+      const j = await r.json();
+      if (j && j.ok && j.result && j.result.config) {
+        applyAudioFx(((j.result.config.player || {}).audioFx) || null);
+      }
+    } catch { /* 网络抖动忽略：下一轮再拉 */ }
   }
 
   /** 取一帧时域波形 → 本窗的 RMS 与峰值（线性 0~1） */
@@ -411,11 +595,28 @@
     const my = ++playSeq;
     const sameSrc = audio.src === url || (audio.src && audio.src.endsWith(url));
     if (!sameSrc) {
-      // 换源前先停一下，减少旧请求被新请求打断时的噪声
-      try { audio.pause(); } catch { /* 忽略 */ }
+      // 快速交接（2026-12-26）：只换 src（按规范隐式触发 load），不再显式 pause()+load()。
+      // 旧曲被新源立即顶掉，不额外派发一次 pause 状态；切歌不等任何淡出，delay=0。
       audio.src = url;
-      audio.load();
     }
+    // ---- 淡入淡出 / 响度：只是增益包络，不阻塞换源与 audio.play()
+    abortFade();
+    if (AFX) {
+      const pol = AFX.fadePolicy('play', { isNewSource: !sameSrc, startPaused: !!startPaused, fade: S.audioFx && S.audioFx.fade });
+      if (!sameSrc) {
+        if (pol.ramp) { pendingFadeIn = { token: fadeGuard.current(), ms: pol.ms }; setFadeNow(pol.gainStart); }
+        else { pendingFadeIn = null; setFadeNow(pol.gainStart); }
+      } else {
+        // 同源（seek / SSE 重连补发的 play）：不把正在响的增益打到 0
+        pendingFadeIn = null;
+        setFadeNow(1);
+      }
+    }
+    // 静态响度：按 SSE play 事件带来的那一份曲目对象重算（在线曲/无标签 → 1.0，不伪造）
+    S.currentTrack = S._pendingTrack || S.currentTrack;
+    S._pendingTrack = null;
+    recomputeLoudness(false);
+    paintAudioFxDebug();
     if (volume != null) { applyVolume(volume); paintVolume(); }
     el.kUrl.textContent = url.length > 90 ? url.slice(0, 90) + '…' : url;
     setStatus('loading');
@@ -449,7 +650,16 @@
     }
   }
 
-  audio.addEventListener('playing', () => setStatus('playing'));
+  audio.addEventListener('playing', () => {
+    // 新曲开始出声：按代际 token 做 0→1 淡入；token 过期（已被更新的 play / pause / stop 取代）就放弃
+    if (pendingFadeIn) {
+      const p = pendingFadeIn;
+      pendingFadeIn = null;
+      if (AFX && fadeGain && ctx && fadeGuard && fadeGuard.isCurrent(p.token)) rampFadeTo(1, p.ms);
+    }
+    paintAudioFxDebug();
+    setStatus('playing');
+  });
   audio.addEventListener('pause', () => { if (!audio.ended) setStatus('paused'); });
   audio.addEventListener('waiting', () => setStatus('loading'));
   audio.addEventListener('ended', () => setStatus('ended'));
@@ -544,13 +754,24 @@
         return;
       }
       if (m.type === 'player') {
-        if (m.action === 'play') { S.loadSeq = m.seq == null ? null : m.seq; play(m.url, m.volume, m.resumeAt, m.startPaused); }
-        else if (m.action === 'pause') audio.pause();
-        else if (m.action === 'resume') audio.play().catch(() => {});
+        if (m.action === 'play') {
+          S.loadSeq = m.seq == null ? null : m.seq;
+          // play 事件带的是即将播放的曲目对象（含本地标签/响度字段）：响度归一化以它为准
+          if (m.track && typeof m.track === 'object') S._pendingTrack = m.track;
+          play(m.url, m.volume, m.resumeAt, m.startPaused);
+        }
+        else if (m.action === 'pause') pauseWithFade();
+        else if (m.action === 'resume') resumeWithFade();
         else if (m.action === 'stop') {
+        abortFade();
+        setFadeNow(1);
         audio.pause();
         audio.removeAttribute('src');
         audio.load();
+        S._pendingTrack = null;
+        S.currentTrack = null;
+        recomputeLoudness(false);
+        paintAudioFxDebug();
         // 不上报 'idle'：这是 engine 自己让我们停的，engine 已经把
         // status 设成 loading，重复上报会两边打架、UI 抖来抖去。
         // 我们自己出错/自然结束时（audio 的 error/ended 事件）自然会报。
@@ -589,6 +810,10 @@
   initGraph();              // 必须在首次 play 之前：crossorigin 要赶在载入媒体之前设好
   audio.volume = 1;         // element 永远满幅 —— 用户音量由图里的 volGain 负责
   paintVolume();
+  paintAudioFxDebug();
+  pullAudioFx();
+  // 控制台「设置 → 声音处理」保存 config.player.audioFx 后，播放核心 2s 内跟上（无需重启/刷新）。
+  setInterval(pullAudioFx, 2000);
   listDevices();
   connect();
   // 设备热插拔

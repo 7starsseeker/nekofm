@@ -19,6 +19,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { DownloadLedger, cleanupDownloadTasks } = require('./download-ledger');
 
 /**
  * 集中索引文件名（放在缓存目录下）。
@@ -104,6 +105,9 @@ class MediaCache {
      * 失效时机：所有会改动缓存的方法末尾调 `_invalidate()`。
      */
     this._statsCache = null;
+    // 下载任务账本：只记录状态历史，不保存可续传进度，也不参与缓存命中判断。
+    // 写失败在账本内部吞掉并记日志，绝不影响 put 的下载结果。
+    this.ledger = new DownloadLedger({ dir: this.dir || '', log: this.log });
   }
 
   /**
@@ -114,6 +118,16 @@ class MediaCache {
   _invalidate() {
     this._statsCache = null;
     this._writeIndex();
+  }
+
+  /**
+   * 开关在线缓存。stats() 的摘要会缓存 enabled 字段，所以切换时必须一并失效，
+   * 否则控制台下一次刷新仍拿到旧值，把刚切好的复选框又拨回去。
+   */
+  setEnabled(on) {
+    this.enabled = on !== false;
+    this._invalidate();
+    return this.enabled;
   }
 
   /**
@@ -133,6 +147,9 @@ class MediaCache {
   init() {
     if (this._loaded) return;
     this._loaded = true;
+    // 即使缓存当前禁用也做一次账本恢复：上次遗留的 pending 不能虚报成“正在下载”。
+    // （new MediaCache + init 只发生一次；resync 也会走这里但 _loaded 拦住重复恢复。）
+    try { if (this.ledger) this.ledger.load(); } catch (e) { this.log('[cache] 下载账本初始化失败:', e.message); }
     if (!this.enabled || !this.dir) return;
     try {
       fs.mkdirSync(this.dir, { recursive: true });
@@ -213,7 +230,7 @@ class MediaCache {
         filesHash: hashFiles(files),
         items: [...this.index.values()].map((m) => ({
           key: m.key, size: m.size, at: m.at, name: m.name, artist: m.artist,
-          source: m.source, contentType: m.contentType,
+          source: m.source, contentType: m.contentType, sha256: m.sha256 || '',
         })),
         lyricSizes: Object.fromEntries(this._lyricSizes),
       }));
@@ -250,7 +267,13 @@ class MediaCache {
     this.init();
     const m = this.index.get(key);
     if (!m) return null;
-    if (!fs.existsSync(m.file)) { this.index.delete(key); return null; }
+    if (!fs.existsSync(m.file)) {
+      // bin 被外部清理了：丢掉索引与对应边车，否则它会永久占据 LRU 统计
+      this.index.delete(key);
+      try { fs.unlinkSync(path.join(this.dir, key + '.json')); } catch { /* 已不存在 */ }
+      this._invalidate();
+      return null;
+    }
     m.at = Date.now();
     try { fs.writeFileSync(path.join(this.dir, key + '.json'), JSON.stringify(m)); } catch { /* 忽略 */ }
     return { file: m.file, size: m.size, meta: m };
@@ -270,9 +293,15 @@ class MediaCache {
     if (this.index.has(key)) return { ok: true, cached: true, skipped: 'already' };
     if (this._active.has(key)) return { ok: true, cached: true, skipped: 'in-flight' };
     this._active.add(key);
+    if (this.ledger) {
+      try { this.ledger.start(key, { name: meta.name || '', artist: meta.artist || '', source: meta.source || '' }); }
+      catch (e) { this.log('[cache] 下载账本 start 失败（不影响下载）:', e.message); }
+    }
 
     const part = path.join(this.dir, key + '.part');
     const bin = path.join(this.dir, key + '.bin');
+    let transferred = 0;
+    let markedOk = false;
     try {
       const res = await fetch(url, { headers: meta.headers || {}, redirect: 'follow' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -290,6 +319,7 @@ class MediaCache {
       const fh = fs.openSync(part, 'w');
       let size = 0;
       let sniffed = ''; // 开头字节认出的真实格式
+      const hasher = crypto.createHash('sha256');
       try {
         const reader = res.body.getReader();
         for (;;) {
@@ -306,7 +336,9 @@ class MediaCache {
             }
           }
           size += buf.length;
+          transferred = size;
           if (size > this.maxFileBytes) throw new Error('超过单文件上限，放弃缓存');
+          hasher.update(buf);
           fs.writeSync(fh, buf);
         }
       } finally {
@@ -319,19 +351,58 @@ class MediaCache {
         key, file: bin, size, at: Date.now(),
         name: meta.name || '', artist: meta.artist || '',
         source: meta.source || '', contentType: type,
+        sha256: hasher.digest('hex'),
       };
       fs.writeFileSync(path.join(this.dir, key + '.json'), JSON.stringify(rec));
       this.index.set(key, rec);
       this._invalidate();
+      // 成功一旦记账就不再被后续异常改写成 failed；已完成历史保留，即使日后被淘汰/清空缓存。
+      if (this.ledger) { try { this.ledger.succeed(key, { bytes: size }); } catch { /* 不影响下载 */ } }
+      markedOk = true;
       await this.evictIfNeeded();
       this.log(`[cache] 已缓存 ${rec.name || key}（${(size / 1048576).toFixed(1)} MB）`
         + (sniffed && !typeOk ? `（CDN 把 ${sniffed} 标成了 ${type || '无类型'}）` : ''));
       return { ok: true, size, file: bin };
     } catch (e) {
       try { if (fs.existsSync(part)) fs.unlinkSync(part); } catch { /* 忽略 */ }
+      if (this.ledger && !markedOk) {
+        try { this.ledger.fail(key, e && e.message ? e.message : String(e), { bytes: transferred }); } catch { /* 不影响下载 */ }
+      }
       return { ok: false, msg: e.message };
     } finally {
       this._active.delete(key);
+    }
+  }
+
+  /** 只读列出下载任务（来自持久账本）。账本损坏时如实报错，不把损坏伪装成空历史。 */
+  listDownloads(opts = {}) {
+    if (!this.ledger) return { ok: false, msg: '下载账本不可用', tasks: [], total: 0 };
+    try {
+      const r = this.ledger.list(opts || {});
+      if (this.ledger._corrupt) {
+        return { ok: false, code: 'LEDGER_CORRUPT', msg: '下载账本损坏或不可读（只读报告，未修改文件）：' + this.ledger._corruptError, readOnly: true, file: this.ledger.file, tasks: [], total: 0 };
+      }
+      return r;
+    } catch (e) {
+      return { ok: false, msg: '读取下载账本失败：' + (e.message || e), tasks: [], total: 0 };
+    }
+  }
+
+  /**
+   * 预览/确认清理下载任务历史（不删除任何 .bin/.part 文件，active pending 永不纳入）。
+   * 规则见 download-ledger.cleanupDownloadTasks；与缓存残渣清理是两个独立令牌。
+   */
+  cleanupDownloadTasks(options = {}) {
+    if (!this.ledger) return { ok: false, msg: '下载账本不可用', count: 0, removed: 0 };
+    try {
+      return cleanupDownloadTasks({
+        ...(options || {}),
+        dir: this.dir || '',
+        ledger: this.ledger,
+        activeKeys: [...this._active],
+      });
+    } catch (e) {
+      return { ok: false, msg: '清理下载账本失败：' + (e.message || e), count: 0, removed: 0 };
     }
   }
 
@@ -452,16 +523,20 @@ class MediaCache {
   /** 清空缓存：**音频与歌词一起清**（同一个子系统，用户点一次就该都干净） */
   async clear() {
     let n = 0;
+    const failed = [];
     for (const m of [...this.index.values()]) {
-      try { fs.unlinkSync(m.file); } catch { /* 忽略 */ }
+      try { fs.unlinkSync(m.file); } catch (e) {
+        // 正被播放占用的文件删不掉：保留索引，不虚报 removed
+        if (e.code !== 'ENOENT') { failed.push({ key: m.key, msg: e.code || e.message }); continue; }
+      }
       try { fs.unlinkSync(path.join(this.dir, m.key + '.json')); } catch { /* 忽略 */ }
+      this.index.delete(m.key);
       n++;
     }
-    this.index.clear();
     this._invalidate();
     const ly = this.clearLyrics();
     if (ly.removed) this.log(`[cache] 同时清掉 ${ly.removed} 条歌词缓存`);
-    return { ok: true, removed: n, lyricsRemoved: ly.removed };
+    return { ok: failed.length === 0 && ly.ok !== false, removed: n, failed, lyricsRemoved: ly.removed, lyricsFailed: ly.failed || [] };
   }
 
   /**
@@ -585,15 +660,22 @@ class MediaCache {
   clearLyrics() {
     if (!this.lyricDir) return { ok: true, removed: 0 };
     let n = 0;
+    const failed = [];
     try {
       for (const f of fs.readdirSync(this.lyricDir)) {
         if (!f.endsWith('.json')) continue;
-        try { fs.unlinkSync(path.join(this.lyricDir, f)); n++; } catch { /* 忽略 */ }
+        try {
+          fs.unlinkSync(path.join(this.lyricDir, f));
+          this._lyricSizes.delete(f.slice(0, -5));
+          n++;
+        } catch (e) {
+          if (e.code === 'ENOENT') this._lyricSizes.delete(f.slice(0, -5));
+          else failed.push({ key: f.slice(0, -5), msg: e.code || e.message });
+        }
       }
     } catch { /* 忽略 */ }
-    this._lyricSizes.clear();   // 内存统计跟着清（不管磁盘上删掉了几个）
     if (n) this._invalidate();
-    return { ok: true, removed: n };
+    return { ok: failed.length === 0, removed: n, failed };
   }
 
   // ================================================ 单条查询 / 单条删除（2026-09-26）
@@ -670,16 +752,35 @@ class MediaCache {
           fs.unlinkSync(m.file);
           try { fs.unlinkSync(path.join(this.dir, audioKey + '.json')); } catch { /* 忽略 */ }
           this.index.delete(audioKey);
+          this._invalidate();
           out.audio = { ok: true, mb: Number(((m.size || 0) / 1048576).toFixed(2)) };
         } catch (e) {
-          out.ok = false;
-          out.audio = { ok: false, msg: `音频正被占用（${e.code || e.message}），停掉播放再删` };
+          if (e.code === 'ENOENT') {
+            // 磁盘上已不存在：同样清掉索引与边车，避免留下幽灵条目
+            try { fs.unlinkSync(path.join(this.dir, audioKey + '.json')); } catch { /* 忽略 */ }
+            this.index.delete(audioKey);
+            this._invalidate();
+            out.audio = { ok: true, mb: 0 };
+          } else {
+            out.ok = false;
+            out.audio = { ok: false, msg: `音频正被占用（${e.code || e.message}），停掉播放再删` };
+          }
         }
       }
     }
     if (lyKey) out.lyrics = this.removeLyrics(lyKey);
     return out;
   }
+
+  /** 用户确认清理了缓存目录里的残渣后，让内存索引与磁盘重新对齐。 */
+  resync() {
+    this.index.clear();
+    this._lyricSizes.clear();
+    this._loaded = false;
+    this.init();
+    this._invalidate();
+    return { ok: true, count: this.index.size, bytes: this.totalBytes() };
+  }
 }
 
-module.exports = { MediaCache };
+module.exports = { MediaCache, sniffMedia };

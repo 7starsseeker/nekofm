@@ -1,353 +1,455 @@
 /* ==========================================================================
-   NekoFM 新版外壳（段1 · 方案 B）—— 只在 /console 生效
+   NekoFM 控制台外壳 —— 唯一的 /console 界面（固定暗色）
    --------------------------------------------------------------------------
-   为什么是"另存一层"而不是改原版面：
-     `/` 与 `/console` 指向同一个 control.html，这份 CSS 只在
-     `html[data-v2="1"]` 下生效，而那个属性由 assets/ui/shell.js 在
-     `location.pathname === '/console'` 时才打上。
-     ⇒ 旧版面一个字节都不变，新版面出问题把窗口指回 `/` 就是完整回退。
-
-   版面（1200×840 实测）：
-     ┌────────────────────────────────────────────┐
-     │ header：logo + 4 个状态 pill（地址去「叠加层」面）│
-     ├────────┬────────────────────────┬────────────┤
-     │ 左导航  │ 当前面（卡片网格）       │ 队列常驻栏  │
-     │ 直播台  │                        │ 当前播放列表 │
-     │ 曲库    │                        │            │
-     │ 叠加层  │                        │            │
-     │ 审核诊断│                        │            │
-     │ ──────│                        │            │
-     │ 设置    │                        │            │
-     ├────────┴────────────────────────┴────────────┤
-     │ footer#playerBar（原样）                      │
-     └────────────────────────────────────────────┘
-   队列恒在右侧，切面不消失 —— 因为"切歌/看队列/点歌"是直播时三个并列的高频动作。
+   左侧导航；中间是当前面；右栏「当前播放列表」只在直播台出现。
+   已收录曲目 / 歌单由 .nk-newpage 自己整套渲染（curation.css）；
+   直播台、曲库管理、叠加层、审核诊断、设置沿用 control.html 的旧卡片标记，
+   这里只统一页头、卡片、表单控件与各面的网格版式，不碰业务事件与 DOM id。
    ========================================================================== */
 
-/* ---------------------------------------------------------------- 骨架 */
+/* ------------------------------------------------------------------ 调色与骨架 */
+html[data-v2="1"] {
+  color-scheme: dark;
+  --bg: #0c1218;
+  --panel: #131b24;
+  --line: #22303d;
+  --text: #c4d0dd;
+  --dim: #8394a7;
+  --accent: #6fd8ea;
+  --ok: #5fd39a;
+  --warn: #f2b55e;
+  --err: #ff8b8b;
+  --v2-bright: #f2f7fd;
+  --v2-soft: #8fa2b5;
+  --v2-panel-hi: #18222d;
+  --v2-line-soft: rgba(255, 255, 255, .055);
+  --v2-sans: "Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑", "Noto Sans SC", "Segoe UI", sans-serif;
+}
+
 html[data-v2="1"] body {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  /* header / 主体 / 播放器栏 / 歌词条（歌词条默认 hidden，不占行） */
   grid-template-rows: auto minmax(0, 1fr) auto auto;
   height: 100vh;
   overflow: hidden;
+  color: var(--text);
+  font-family: var(--v2-sans);
+  background:
+    radial-gradient(ellipse 70% 48% at 68% -12%, rgba(80, 148, 174, .14), transparent 68%),
+    radial-gradient(ellipse 44% 38% at 102% 40%, rgba(75, 112, 170, .07), transparent 70%),
+    #0c1218;
 }
-html[data-v2="1"] header { grid-row: 1; padding: 8px 14px; gap: 10px; }
-/* 分页容器与新外壳互斥：页签、main、aside 全部让位 */
-html[data-v2="1"] main,
-html[data-v2="1"] aside,
+
+/* 旧 v1 的直接子元素让位；新面里的语义 <main>/<aside> 不受影响 */
+html[data-v2="1"] body > main,
+html[data-v2="1"] body > aside,
 html[data-v2="1"] #tabs,
 html[data-v2="1"] body > .tip { display: none !important; }
+html[data-v2="1"] body > header { grid-row: 1; }
 html[data-v2="1"] footer#playerBar { grid-row: 3; }
 html[data-v2="1"] #lyricStrip { grid-row: 4; }
 
+/* ------------------------------------------------------------------ 顶栏 */
+html[data-v2="1"] body > header {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 54px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--v2-line-soft);
+  background: linear-gradient(180deg, rgba(15, 23, 32, .92), rgba(12, 18, 25, .82));
+}
+html[data-v2="1"] body > header h1 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 8px 0 0;
+  color: #ecf8ff;
+  font: 800 18px/1.2 "Segoe UI", var(--v2-sans);
+  letter-spacing: -.2px;
+}
+html[data-v2="1"] body > header h1 .app-logo { width: 22px; height: 22px; border-radius: 6px; }
+html[data-v2="1"] body > header .pill {
+  padding: 3px 10px;
+  border: 1px solid #243443;
+  border-radius: 999px;
+  background: #131d27;
+  color: #91a5b9;
+  font-size: 11.5px;
+  line-height: 1.65;
+  white-space: nowrap;
+}
+html[data-v2="1"] body > header .pill.ok { border-color: rgba(95, 211, 154, .24); background: rgba(39, 122, 86, .16); color: #8ee5bc; }
+html[data-v2="1"] body > header .pill.off { border-color: rgba(255, 139, 139, .2); background: rgba(132, 45, 55, .18); color: #ff9d9d; }
+
+/* ------------------------------------------------------------------ 左导航 */
 #v2wrap {
   grid-row: 2;
   display: grid;
-  grid-template-columns: 156px minmax(0, 1fr) 344px;
+  grid-template-columns: 156px minmax(0, 1fr) 340px;
   min-height: 0;
   overflow: hidden;
 }
-
-/* ---------------------------------------------------------------- 左导航 */
+/* 只有直播台把宽度让给队列栏；其余面队列栏既隐藏也不占列 */
+#v2wrap:not([data-face="live"]) { grid-template-columns: 156px minmax(0, 1fr); }
 #v2nav {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 10px 8px;
-  border-right: 1px solid var(--line);
-  background: #0e141b;
+  gap: 3px;
+  padding: 18px 10px 16px;
+  border-right: 1px solid var(--v2-line-soft);
+  background: linear-gradient(180deg, rgba(11, 17, 24, .72), rgba(10, 15, 21, .5));
   overflow: auto;
 }
 #v2nav .v2-nav-btn {
+  position: relative;
   display: block;
   width: 100%;
-  text-align: left;
-  padding: 7px 10px;
-  border: 0;
-  border-radius: 8px;
+  padding: 9px 13px;
+  border: 1px solid transparent;
+  border-radius: 10px;
   background: transparent;
-  color: #9fb0c4;
-  font-size: 13px;
+  color: #93a5b8;
+  font: 500 13.5px/1.45 var(--v2-sans);
+  text-align: left;
   cursor: pointer;
+  transition: background .15s ease, color .15s ease, border-color .15s ease;
 }
-#v2nav .v2-nav-btn:hover { background: #172030; border-color: transparent; }
-#v2nav .v2-nav-btn.active { background: #14313d; color: #d9f6ff; font-weight: 600; }
-/* 设置钉在底部：MS 的「app settings」规范就要求入口是导航的最后一项 */
+#v2nav .v2-nav-btn:hover { border-color: rgba(111, 216, 234, .09); background: rgba(111, 216, 234, .055); color: #d8e9f4; }
+#v2nav .v2-nav-btn.active {
+  border-color: rgba(111, 216, 234, .16);
+  background: linear-gradient(90deg, rgba(95, 205, 226, .17), rgba(95, 205, 226, .055));
+  color: #effbff;
+  font-weight: 700;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .035);
+}
+#v2nav .v2-nav-btn.active::before {
+  content: '';
+  position: absolute;
+  left: -1px;
+  top: 50%;
+  width: 3px;
+  height: 16px;
+  margin-top: -8px;
+  border-radius: 3px;
+  background: var(--accent);
+  box-shadow: 0 0 10px rgba(111, 216, 234, .5);
+}
+#v2nav .v2-nav-btn:focus-visible { outline: 2px solid rgba(111, 216, 234, .7); outline-offset: 1px; }
 #v2nav .v2-nav-spacer { flex: 1 1 auto; min-height: 12px; }
-#v2nav .v2-nav-sep { height: 1px; background: var(--line); margin: 6px 4px; }
-/* 逃生门：回旧版面。做成低调的链接而不是按钮 —— 它不是日常动作。 */
-#v2nav .v2-nav-back {
-  display: block;
-  margin-top: 4px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  font-size: 12px;
-  color: #647687;
-  text-decoration: none;
-}
-#v2nav .v2-nav-back:hover { background: #172030; color: #a9bccf; }
-/* ⚠️ 这条不能删。`hidden` 属性靠 UA 样式表的 `display:none` 生效，而作者样式
-   优先于 UA 样式 —— 上面那条 `display:block` 会把 `back.hidden = true` 彻底盖掉，
-   结果是"开关能写进 localStorage、入口却照旧显示"（2026-10-25 用户实测：
-   取消勾选并重启后入口仍在）。显式补一条 [hidden] 才真的藏得住。 */
-#v2nav .v2-nav-back[hidden] { display: none; }
+#v2nav .v2-nav-sep { height: 1px; margin: 4px 6px; background: var(--v2-line-soft); }
 
-/* ------------------------------------------------------------ 中间的内容面 */
-#v2main { overflow: auto; padding: 12px 14px; min-width: 0; }
+/* ------------------------------------------------------------------ 主内容区 */
+#v2main { min-width: 0; overflow: auto; padding: 22px 28px 30px; }
 .v2face { display: none; }
 .v2face.active {
   display: grid;
-  /* 卡片按可用宽度自动分列：这就是"翻页太长"的正解 —— 不是把卡片做小，
-     而是让两列并排，同样的内容高度直接减半。
-     下限取 330px：主区在 1200 窗口下是 700px，360 会差 32px 只排一列（实测踩过），
-     330 正好两列（330×2 + 12 间距 = 672 ≤ 700）。 */
-  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  grid-template-columns: repeat(12, minmax(0, 1fr));
   align-content: start;
-  align-items: start;   /* 各卡片按自己的内容高度，不被同行拉高留空洞 */
-  gap: 12px;
+  align-items: start;
+  gap: 16px;
 }
-#v2main .card { margin: 0; min-width: 0; }
-/* 直播台是"一个舞台 + 一个输入框"，卡片不需要两列 */
-.v2face[data-face="live"] { grid-template-columns: minmax(0, 1fr); }
-/* 设置面全是表单：两列会把「每人同时最多 2 首・冷却 60 秒」这类行内单位挤断行
-   （1200 窗口实测），所以单列并给内容宽度上限。低频面允许滚动。 */
-.v2face[data-face="settings"] { grid-template-columns: minmax(0, 1fr); }
-.v2face[data-face="settings"] > .card { max-width: 720px; }
+#v2main .card { min-width: 0; margin: 0; }
 
-/* 曲库面也是单列：这些卡片里是**带逐行按钮的列表**，两列时每行只有 330px，
-   实测行内元素（序号 / 歌名 / 缓存徽标 / 歌手 / 来源 / 4 个按钮）加起来超过容器宽度，
-   于是 `flex-shrink` 把歌名 `.nm` 压成 **0px 宽**、按钮折成 3 行（行高 92px）。
-   列表要的是"一行装得下"，不是"并排两张卡"。 */
-.v2face[data-face="library"] { grid-template-columns: minmax(0, 1fr); }
+/* ------------------------------------------------------------------ 统一页头（旧卡面） */
+.v2-hero { grid-column: 1 / -1; min-width: 0; padding: 2px 2px 4px; }
+.v2-hero-crumb { margin-bottom: 8px; color: #7e90a3; font-size: 11.5px; line-height: 1.5; letter-spacing: .02em; }
+.v2-hero-crumb b { color: #a5b8cb; font-weight: 600; }
+.v2-hero-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 12px; }
+.v2-hero-title { margin: 0; color: var(--v2-bright); font-size: 27px; font-weight: 800; line-height: 1.22; letter-spacing: .01em; }
+.v2-hero-en { color: var(--accent); font: 700 10.5px/1.4 "Segoe UI", var(--v2-sans); letter-spacing: .19em; text-transform: uppercase; }
+.v2-hero-sub { max-width: 70ch; margin: 8px 0 0; color: #8c9eb1; font-size: 12.5px; line-height: 1.75; }
 
-/* 横跨整行的卡（目前只有「叠加层地址」）：地址很长、两列会挤成省略号，
-   而且它是这个面里最需要一眼看见的东西 —— 用户反馈过它被表单压到折叠线以下。 */
-.v2face > .card.v2-wide { grid-column: 1 / -1; }
-.v2-addr-row { flex-wrap: wrap; align-items: center; gap: 8px; }
-.v2-addr-row .v2-addr-label { flex: 0 0 5.5em; }
-/* 地址在顶栏时代是 `flex:0 1 300px` + `word-break:break-all`（内联样式），
-   300px 装不下 `http://127.0.0.1:37821/overlay?only=lyrics`，会在 `lyr|ics` 处断成两行。
-   这里横跨整行有富余空间，让它吃掉剩余宽度、单行显示，真放不下再省略号。 */
-.v2-addr-row .addr {
-  flex: 1 1 auto !important;
-  min-width: 0;
-  word-break: normal !important;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+/* ------------------------------------------------------------------ 统一的暗色卡片与控件 */
+html[data-v2="1"] .v2face > .card,
+html[data-v2="1"] #v2rail .card {
+  padding: 20px 22px 18px;
+  border: 1px solid #22303d;
+  border-radius: 16px;
+  background: linear-gradient(165deg, rgba(24, 34, 45, .96), rgba(17, 25, 34, .97));
+  color: var(--text);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .028), 0 14px 34px rgba(0, 0, 0, .13);
 }
-
-/* 列表行：一行装不下时**换行**，不许把歌名压没。
-   实测依据（1200 窗口，曲库面，`#savedList` 第一行）：11 个行内元素
-   （序号 / 歌名 / 缓存徽标 / 歌手 / 来源 / 播放・已缓存・已保存・拉黑・删除 / 匹配方式下拉）
-   加起来 ≥642px，而 li 是 `flex-wrap: nowrap` + 歌名 `flex:1 1 0%` ——
-   结果歌名被压到 0px（宽度为 0，根本看不见），按钮里的字自己折成两行（行高 42px）。
-   给歌名一个真实的下限（12em 基准），其余元素就换到第二行去，各字都不再断。 */
-html[data-v2] .v2face li { flex-wrap: wrap; }
-/* 歌名列**定宽**——不是弹性列。实测：歌名 flex:1 会吸收全部余量，于是后面
-   的「已缓存 / 歌手 / 点歌人 / 时长」在每一行都落在不同 x 上（截图逐行量过：
-   徽标 525 / 540 / 624），纵向扫视时整张表在晃。成熟播放器的名字列都是定宽 +
-   超长截断（悬停看全文），列才立得住。22em ≈ 286px，配合右侧各定宽列刚好一行。 */
-html[data-v2] .v2face li .nm {
-  /* 歌名是**唯一弹性列** —— 这是 8 个成熟列表的共识：没有一家让两列同吃剩余宽度
-     （foobar 的 Title、Columns UI 的 Album、MusicBee 的 Title+Album、Quod Libet 的
-     Title、点歌机 Songify 的 Artist+Title）。其余列全部定宽，于是每行的歌名宽度
-     都相同、后面各列自然对齐。240px 是下限：再窄就装不下中等长度歌名。 */
-  /* flex-basis 必须是 **0**，不能是 auto：basis auto 时行宽取决于该行歌名自身长度，
-     长歌名会把后面的列整体推右、把「删除」挤到第二行（截图第 9 行就是这么坏的）。
-     basis 0 + tabular 定宽兄弟列 ⇒ 每行拿到完全相同的歌名宽度，列才真的对齐。 */
-  flex: 1 1 0;
-  min-width: 240px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-html[data-v2] .v2face li > button,
-html[data-v2] .v2face li > select { white-space: nowrap; }
-
-/* ---------------------------------------------------------------------------
-   列表行的列宽纪律（照着成熟播放器的列表抄，不是自创）
-   ---------------------------------------------------------------------------
-   foobar2000 / MusicBee / AIMP 的 playlist 都是这个骨架：
-     序号 | 歌名（**唯一弹性列**） | 次要列（歌手/专辑，超长截断） | 时长（定宽右对齐） | 行内操作
-   要点是**只有歌名可以被压缩**，其余列要么定宽、要么有上限：
-     · 序号用 tabular-nums 定宽 —— 不定宽的话 9 → 10 会左右抖一行；
-     · 歌手/点歌人给上限 + 省略号 —— 否则一个长歌手名会把歌名挤掉（用户实测踩到）；
-     · 时长定宽右对齐 —— 不定宽就随歌名长短左右跳，扫视时整张表都在动；
-     · 行内操作推到最右边成一整块 —— 换行时整块掉到第二行，而不是逐个散开。
-   区间选择器限定在 `html[data-v2]` + `.v2face` 内：旧版面 `/` 一个字节都不动。
-   --------------------------------------------------------------------------- */
-html[data-v2] .v2face li .idx {
-  flex: none;
-  min-width: 2.2em;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-html[data-v2] .v2face li .by {
-  flex: none;
-  width: 9em;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-/* 点歌人是"谁点的"，比歌手次要：再收窄一档 */
-html[data-v2] .v2face li .by-user { width: 4.5em; opacity: .8; }
-/* 缓存角标也是定宽列槽：没有缓存的曲目（或本地曲目）那一格留空但**占位** */
-html[data-v2] .v2face li .cache-badge {
-  flex: none;
-  width: 3.8em;
-  text-align: center;
-  overflow: hidden;
-  white-space: nowrap;
-}
-html[data-v2] .v2face li .dur {
-  flex: none;
-  width: 4.2em;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-  color: var(--dim);
-  font-size: 12px;
-}
-/* 第一个按钮把整块操作推右：装得下时"左边信息 / 右边操作"，
-   装不下时这一整块掉到第二行右侧，仍是齐的一行 */
-html[data-v2] .v2face li > button:first-of-type,
-html[data-v2] .v2face li > select:first-of-type { margin-left: auto; }
-/* 扫长列表时鼠标所在行要能跟住（AIMP/MusicBee 都高亮当前行） */
-html[data-v2] .v2face li:hover { background: rgba(126, 231, 255, .06); }
-
-/* 曲库面：把队列栏让给列表。
-   实测（1200 窗口）一条「已保存播放列表」行有 11 个行内元素，一行要 ~780px 才不折；
-   留 344px 给队列栏后列表只剩 642px —— 歌名被 flex 压成 0 宽（用户报的"歌名不显示"）。
-   整理曲库时队列栏没有用（要看队列回直播台），所以这个面收成两列。 */
-#v2wrap[data-face="library"] { grid-template-columns: 156px minmax(0, 1fr); }
-#v2wrap[data-face="library"] #v2rail { display: none; }
-
-/* 列表卡统一内滚：一条 190 首的歌单不该把整张卡撑到 590px 高，
-   也不该把整面推到三屏以外。
-   `#cacheList` 不在名单里 —— 它在 control.html:582 自带 `style="max-height:420px;overflow:auto"`，
-   内联样式优先级高于本文件，硬压要上 !important，不如让它按作者的原意停在自己那一档。 */
-html[data-v2] .v2face #savedList,
-html[data-v2] .v2face #histList,
-html[data-v2] .v2face #localList { max-height: 340px; overflow: auto; }
-
-/* ------------------------------------------------------------ 队列常驻栏 */
-#v2rail {
-  overflow: auto;
-  padding: 12px 12px 12px 0;
-  border-left: 1px solid var(--line);
-  background: #0e141b;
-  min-width: 0;
-}
-#v2rail .card {
+html[data-v2="1"] .v2face > .card > h2,
+html[data-v2="1"] #v2rail .card > h2 {
   display: flex;
-  flex-direction: column;
-  min-height: 100%;
-  margin: 0;
+  align-items: center;
+  gap: 9px;
+  margin: 0 0 15px;
+  color: #edf5fc;
+  font: 700 15px/1.4 var(--v2-sans);
+  letter-spacing: .01em;
+  text-transform: none;
 }
-/* 队列列表吃掉剩余高度：队列是这一栏唯一的主角 */
-#v2rail .card > #queue {
-  flex: 1 1 auto;
-  max-height: none;
-  overflow: auto;
+html[data-v2="1"] .v2face > .card > h2::before,
+html[data-v2="1"] #v2rail .card > h2::before {
+  content: '';
+  flex: none;
+  width: 3px;
+  height: 14px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, #8be6f4, #4bb6cc);
+}
+html[data-v2="1"] .v2face > .card .row { gap: 9px; margin-bottom: 10px; }
+html[data-v2="1"] .v2face > .card .tip,
+html[data-v2="1"] #v2rail .tip { color: #8496a9; font-size: 12px; line-height: 1.72; }
+html[data-v2="1"] .v2face > .card a,
+html[data-v2="1"] #v2rail a { color: #79d9e9; }
+html[data-v2="1"] .v2face > .card label.lbl { color: #8fa2b5; }
+
+html[data-v2="1"] .v2face > .card input[type=text],
+html[data-v2="1"] .v2face > .card input[type=number],
+html[data-v2="1"] .v2face > .card select,
+html[data-v2="1"] .v2face > .card textarea {
+  padding: 8px 11px;
+  border: 1px solid #283848;
+  border-radius: 10px;
+  background: #0d151e;
+  color: #dbe7f2;
+  font: 13px/1.45 var(--v2-sans);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, .2);
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+html[data-v2="1"] .v2face > .card input::placeholder,
+html[data-v2="1"] .v2face > .card textarea::placeholder { color: #607387; }
+html[data-v2="1"] .v2face > .card input[type=text]:focus,
+html[data-v2="1"] .v2face > .card input[type=number]:focus,
+html[data-v2="1"] .v2face > .card select:focus,
+html[data-v2="1"] .v2face > .card textarea:focus {
+  outline: none;
+  border-color: rgba(111, 216, 234, .7);
+  box-shadow: 0 0 0 3px rgba(111, 216, 234, .1);
+}
+html[data-v2="1"] .v2face > .card input[type=range] { accent-color: var(--accent); }
+html[data-v2="1"] .v2face > .card input[type=checkbox],
+html[data-v2="1"] .v2face > .card input[type=radio] { accent-color: #5fc9dd; }
+
+html[data-v2="1"] .v2face > .card button,
+html[data-v2="1"] #v2rail button {
+  padding: 7px 13px;
+  border: 1px solid #2a3b4c;
+  border-radius: 9px;
+  background: #192532;
+  color: #d3e0ec;
+  font: 500 13px/1.4 var(--v2-sans);
+  cursor: pointer;
+  transition: background .15s ease, border-color .15s ease, color .15s ease, box-shadow .15s ease;
+}
+html[data-v2="1"] .v2face > .card button:hover,
+html[data-v2="1"] #v2rail button:hover { border-color: #3e566d; background: #202f3f; color: #f2f9ff; }
+html[data-v2="1"] .v2face > .card button.primary,
+html[data-v2="1"] #v2rail button.primary {
+  border-color: rgba(147, 235, 249, .45);
+  background: linear-gradient(180deg, #7bdff0, #5cc8de);
+  color: #04171e;
+  font-weight: 700;
+  box-shadow: 0 6px 16px rgba(85, 196, 219, .16), inset 0 1px 0 rgba(255, 255, 255, .28);
+}
+html[data-v2="1"] .v2face > .card button.primary:hover,
+html[data-v2="1"] #v2rail button.primary:hover { border-color: rgba(178, 244, 255, .7); background: linear-gradient(180deg, #8ee7f5, #6ad2e5); color: #031319; }
+html[data-v2="1"] .v2face > .card button.ghost { border-color: transparent; background: transparent; color: #9db1c4; }
+html[data-v2="1"] .v2face > .card button.ghost:hover { border-color: #2f4355; background: rgba(111, 216, 234, .07); color: #e8f7fd; }
+/* 地址卡里的复制按钮是主操作，不能像普通弱按钮一样只剩文字 */
+html[data-v2="1"] .v2face > .card .v2-addr-row button.ghost { border-color: #2a4355; background: rgba(111, 216, 234, .06); color: #b9dbe6; padding: 7px 14px; }
+html[data-v2="1"] .v2face > .card .v2-addr-row button.ghost:hover { border-color: #3e6478; background: rgba(111, 216, 234, .12); color: #eefaff; }
+html[data-v2="1"] .v2face > .card button:focus-visible,
+html[data-v2="1"] #v2rail button:focus-visible { outline: 2px solid rgba(111, 216, 234, .75); outline-offset: 2px; }
+html[data-v2="1"] .v2face > .card button:disabled { opacity: .45; cursor: not-allowed; }
+html[data-v2="1"] .v2face > .card button.danger,
+html[data-v2="1"] .v2face > .card button.danger:hover { border-color: rgba(255, 139, 139, .3); color: #ffadad; }
+html[data-v2="1"] .v2face > .card button.danger:hover { background: rgba(170, 60, 70, .16); }
+
+/* 列表与日志：行距更松，但列表内的小按钮不跟着上面的常规按钮一起膨胀 */
+html[data-v2="1"] .v2face > .card ul.q li { gap: 8px; padding: 8px 6px; border-bottom: 1px solid var(--v2-line-soft); font-size: 13px; border-radius: 6px; }
+html[data-v2="1"] .v2face > .card ul.q li:hover { background: rgba(111, 216, 234, .045); }
+html[data-v2="1"] .v2face > .card ul.q li > button,
+html[data-v2="1"] .v2face > .card ul.q li > select,
+html[data-v2="1"] #v2rail ul.q li > button,
+html[data-v2="1"] #v2rail ul.q li > select { padding: 3px 8px; border-radius: 7px; font-size: 11.5px; line-height: 1.5; }
+html[data-v2="1"] .v2face > .card .log { max-height: 220px; overflow: auto; color: #91a4b7; font-size: 12px; line-height: 1.75; }
+html[data-v2="1"] .v2face > .card .log div { padding: 3px 0; border-bottom: 1px solid rgba(255, 255, 255, .04); }
+html[data-v2="1"] .v2face > .card code { padding: 1px 5px; border-radius: 5px; background: rgba(111, 216, 234, .08); color: #9edfea; }
+html[data-v2="1"] .v2face > .card .v2-status {
+  margin: 9px 0 3px;
+  padding: 7px 11px;
+  border-left: 3px solid #4fbfd4;
+  border-radius: 7px;
+  background: rgba(111, 216, 234, .06);
+  color: #b9cadb;
+  font-size: 12.5px;
+  line-height: 1.65;
 }
 
-/* --------------------------------------------------------- 说明文字折叠 */
-/* 旧版面 106 段 / 3822 字说明常驻在卡片里；这里改成默认收起的一行「说明」。
-   不搬到另一个面，是因为说明与旁边的控件强相关（"为什么这个按钮是这样"），
-   搬走就丢上下文；折叠达到同样效果而不丢信息。 */
-.v2-notes { margin-top: 10px; border-top: 1px dashed #1d2632; }
-.v2-notes > summary {
-  list-style: none;
-  cursor: pointer;
-  font-size: 12px;
-  color: #7d8ea3;
-  padding: 6px 0 2px;
-  user-select: none;
-}
+/* 说明折叠 */
+.v2-notes { margin-top: 12px; border-top: 1px solid var(--v2-line-soft); }
+.v2-notes > summary { display: inline-flex; align-items: center; gap: 5px; padding: 8px 0 1px; list-style: none; color: #7f93a8; font-size: 12px; cursor: pointer; user-select: none; }
 .v2-notes > summary::-webkit-details-marker { display: none; }
-.v2-notes > summary::before { content: '？ '; color: #4f6478; }
-.v2-notes > summary:hover { color: #a9bccf; }
-.v2-notes[open] > summary { color: #a9bccf; }
-.v2-notes .tip { font-size: 12px; color: #8fa2b7; line-height: 1.7; padding: 4px 0 6px; }
+.v2-notes > summary::before { content: '＋'; color: #58758a; font-size: 11px; }
+.v2-notes[open] > summary::before { content: '－'; }
+.v2-notes > summary:hover { color: #bfeaf3; }
+.v2-notes[open] > summary { color: #a9c0d2; }
+.v2-notes .tip { padding: 6px 0 5px; color: #8b9eb1; font-size: 12px; line-height: 1.78; }
+.v2-notes .tip b { color: #b9ccdb; font-weight: 600; }
 .v2-notes:not([open]) .tip { display: none; }
 
-/* --------------------------------------------------- 不许折进入的实时读数 */
-/* 登录状态是"要一眼看见"的东西：它被折进「说明」之后，用户看到的是两张
-   都写着"可选"的卡，实际登没登录得点开折叠才知道。加 `.v2-keep` 让外壳跳过它
-   （见 shell.js 第 3 步），这里只负责让它看起来像一条**状态行**而不是一段说明。 */
-.v2-status {
-  margin: 8px 0 2px;
-  padding: 6px 10px;
-  border-left: 3px solid #2b3a4c;
-  border-radius: 4px;
-  background: #141b24;
-  color: #c9d6e4;
-  font-size: 13px;
-  line-height: 1.6;
+/* ------------------------------------------------------------------ 直播台 */
+.v2face[data-face="live"].active {
+  grid-template-columns: minmax(300px, .82fr) minmax(0, 1.38fr);
+  grid-template-areas: "hero hero" "status search";
+  align-items: stretch;
+}
+.v2face[data-face="live"] > #liveCard { grid-area: status; position: relative; overflow: hidden; padding: 22px 24px; border-color: #284252; background: radial-gradient(ellipse at 88% 0%, rgba(104, 209, 228, .16), transparent 58%), linear-gradient(155deg, #182632, #111923 72%); }
+.v2face[data-face="live"] > #liveCard::after { content: ''; position: absolute; right: -34px; bottom: -48px; width: 150px; height: 150px; border: 1px solid rgba(111, 216, 234, .12); border-radius: 50%; pointer-events: none; }
+.v2face[data-face="live"] > #liveCard > h2 { color: #9fdfea; letter-spacing: .08em; }
+.v2face[data-face="live"] > #liveCard > .row { position: relative; z-index: 1; align-items: center; gap: 11px; margin-bottom: 0; }
+.v2face[data-face="live"] > #liveCard > .row .pill { padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+.v2face[data-face="live"] > #liveCard > .row .tip { color: #a8bfd0; font-size: 12.5px; }
+.v2face[data-face="live"] > .card:not(#liveCard) { grid-area: search; }
+.v2face[data-face="live"] > .card:not(#liveCard) input[type=text] { min-height: 36px; }
+
+/* ------------------------------------------------------------------ 曲库管理 */
+.v2face[data-face="library"].active {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: "hero" "import" "history" "cache" "local";
+}
+.v2face[data-face="library"] > .card:has(#plInput) { grid-area: import; }
+.v2face[data-face="library"] > .card:has(#histList) { grid-area: history; }
+.v2face[data-face="library"] > .card:has(#cacheList) { grid-area: cache; }
+.v2face[data-face="library"] > .card:has(#localList) { grid-area: local; }
+.v2face[data-face="library"] #cacheList { max-height: 300px; overflow: auto; }
+.v2face[data-face="library"] > .card:has(#histList) { background: linear-gradient(165deg, rgba(24, 35, 45, .93), rgba(16, 24, 33, .96)); }
+.v2face[data-face="library"] > .card:has(#localList) ul.q { display: grid; grid-template-columns: minmax(0, 1fr); }
+.v2face[data-face="library"] > .card:has(#localList) ul.q li { min-width: 0; }
+
+/* ------------------------------------------------------------------ 叠加层 */
+.v2face[data-face="overlay"].active {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: "hero" "addr" "preview" "lyric" "info";
+  align-items: start;
+}
+.v2face[data-face="overlay"] > .card.v2-wide { grid-area: addr; border-color: #263d4b; background: radial-gradient(ellipse at 8% 0%, rgba(111, 216, 234, .075), transparent 42%), linear-gradient(165deg, rgba(24, 35, 46, .97), rgba(16, 24, 33, .97)); }
+.v2face[data-face="overlay"] > .card:has(#btnPreviewLyrics) { grid-area: preview; }
+.v2face[data-face="overlay"] > .card:has(#oFont) { grid-area: lyric; }
+.v2face[data-face="overlay"] > .card:has(#ibEnabled) { grid-area: info; }
+.v2-addr-row { align-items: center; flex-wrap: wrap; gap: 9px; }
+.v2-addr-row .v2-addr-label { flex: 0 0 5.5em; color: #91a9bc; font-size: 12px; }
+.v2-addr-row .addr { flex: 1 1 auto !important; min-width: 0; padding: 8px 12px; border: 1px solid #223747; border-radius: 9px; background: #0b141c; color: #95dbe8; font: 12px/1.55 ui-monospace, Consolas, monospace; word-break: normal !important; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.v2face[data-face="overlay"] > .card.v2-wide .row:last-of-type { margin-bottom: 0; }
+
+/* ------------------------------------------------------------------ 审核诊断 */
+.v2face[data-face="ops"].active {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: "hero" "test" "black" "demo" "log";
+  align-items: start;
+}
+.v2face[data-face="ops"] > .card:has(#tcGroups) { grid-area: test; }
+.v2face[data-face="ops"] > .card:has(#blEnabled) { grid-area: black; }
+.v2face[data-face="ops"] > .card:has(#btnDemoStart) { grid-area: demo; }
+.v2face[data-face="ops"] > .card:has(#log) { grid-area: log; }
+.v2face[data-face="ops"] > .card:has(#log) .log { max-height: 150px; }
+
+/* ------------------------------------------------------------------ 设置（单列整行，表单保持 DOM 原顺序） */
+.v2face[data-face="settings"].active { display: grid; grid-template-columns: minmax(0, 1fr); max-width: none; margin: 0; gap: 16px; }
+.v2face[data-face="settings"] > * { width: 100%; margin: 0; }
+.v2face[data-face="settings"] > .v2-hero { display: block; padding-top: 2px; }
+.v2face[data-face="settings"] .grid2 { gap: 10px; }
+
+/* ------------------------------------------------------------------ 右栏：只属于直播台 */
+#v2rail {
+  min-width: 0;
+  overflow: auto;
+  padding: 22px 20px 24px 0;
+  border-left: 1px solid var(--v2-line-soft);
+  background: linear-gradient(180deg, rgba(11, 18, 25, .48), rgba(11, 18, 25, .16));
+}
+#v2rail[hidden] { display: none !important; }
+#v2wrap:not([data-face="live"]) #v2rail { display: none; }
+#v2rail .card { display: flex; flex-direction: column; min-height: 100%; margin: 0; padding: 20px 18px; }
+#v2rail .card > #queue { flex: 1 1 auto; max-height: none; overflow: auto; }
+#v2rail ul.q li { gap: 8px; padding: 8px 5px; border-bottom: 1px solid var(--v2-line-soft); font-size: 12.5px; }
+#v2rail ul.q li:hover { background: rgba(111, 216, 234, .045); }
+#v2rail ul.q li.q-current { padding-left: 9px; border-left: 2px solid var(--accent); border-radius: 7px; background: linear-gradient(90deg, rgba(111, 216, 234, .14), rgba(111, 216, 234, .015)); }
+#v2rail ul.q .idx { color: #688196; }
+#v2rail ul.q .by { color: #8196ab; }
+#v2rail .card > .tip { line-height: 1.75; }
+#v2rail .card > button { margin-top: 10px; }
+
+/* ------------------------------------------------------------------ 已收录 / 歌单：整页自渲染 */
+#v2wrap[data-face="collection"] #v2main,
+#v2wrap[data-face="playlists"] #v2main { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
+.v2face[data-face="collection"].active,
+.v2face[data-face="playlists"].active { display: block; flex: 1 1 auto; height: 100%; min-height: 0; }
+.v2-mount { height: 100%; min-height: 0; overflow: auto; }
+#v2mount-playlists { overflow: hidden; }
+
+/* ------------------------------------------------------------------ 旧的列表列宽纪律（曲库行不挤没歌名） */
+html[data-v2] .v2face li { flex-wrap: wrap; }
+html[data-v2] .v2face li .nm { flex: 1 1 0; min-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html[data-v2] .v2face li > button,
+html[data-v2] .v2face li > select { white-space: nowrap; }
+html[data-v2] .v2face li .idx { flex: none; min-width: 2.2em; text-align: right; font-variant-numeric: tabular-nums; }
+html[data-v2] .v2face li .by { flex: none; width: 9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html[data-v2] .v2face li .by-user { width: 4.5em; opacity: .8; }
+html[data-v2] .v2face li .cache-badge { flex: none; width: 3.8em; text-align: center; overflow: hidden; white-space: nowrap; }
+html[data-v2] .v2face li .dur { flex: none; width: 4.2em; text-align: right; font-variant-numeric: tabular-nums; color: var(--dim); font-size: 12px; }
+html[data-v2] .v2face li > button:first-of-type,
+html[data-v2] .v2face li > select:first-of-type { margin-left: auto; }
+html[data-v2] .v2face #histList,
+html[data-v2] .v2face #localList { max-height: 300px; overflow: auto; }
+
+/* ------------------------------------------------------------------ 滚动条 */
+html[data-v2="1"] #v2main::-webkit-scrollbar,
+html[data-v2="1"] #v2rail::-webkit-scrollbar,
+html[data-v2="1"] #v2wrap .v2-mount::-webkit-scrollbar,
+html[data-v2="1"] #v2wrap ul::-webkit-scrollbar,
+html[data-v2="1"] #v2wrap .log::-webkit-scrollbar { width: 9px; height: 9px; }
+html[data-v2="1"] #v2main::-webkit-scrollbar-thumb,
+html[data-v2="1"] #v2rail::-webkit-scrollbar-thumb,
+html[data-v2="1"] #v2wrap .v2-mount::-webkit-scrollbar-thumb,
+html[data-v2="1"] #v2wrap ul::-webkit-scrollbar-thumb,
+html[data-v2="1"] #v2wrap .log::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 99px; background: #2b3e50; background-clip: padding-box; }
+html[data-v2="1"] #v2main::-webkit-scrollbar-thumb:hover { background: #3c546b; background-clip: padding-box; }
+
+/* ------------------------------------------------------------------ 中等窗口 */
+@media (max-width: 1400px) {
+  .v2face[data-face="live"].active { grid-template-columns: minmax(0, 1fr); grid-template-areas: "hero" "status" "search"; }
 }
 
-/* ------------------------------------------------------------ 窄窗适配 */
-/* 窗口最小宽度是 920（src/main/index.js 的 minWidth）：
-   920 - 156 - 344 = 420 给内容，两列放不下 ⇒ 收窄导航与队列栏。 */
-@media (max-width: 1080px) {
-  /* 64px 才能放下 4 个 11px 汉字（审核诊断）；56px 会折成两行（实测）。 */
-  #v2wrap { grid-template-columns: 64px minmax(0, 1fr) 296px; }
-  #v2nav { padding: 10px 4px; }
-  #v2nav .v2-nav-btn,
-  #v2nav .v2-nav-back {
-    text-align: center;
-    padding: 7px 2px;
-    font-size: 11px;
-    white-space: nowrap;
-  }
-  .v2face.active { grid-template-columns: minmax(0, 1fr); }
+/* ------------------------------------------------------------------ 窄窗（最小 920） */
+@media (max-width: 1180px) {
+  #v2wrap { grid-template-columns: 72px minmax(0, 1fr) 300px; }
+  #v2wrap:not([data-face="live"]) { grid-template-columns: 72px minmax(0, 1fr); }
+  #v2nav { padding: 14px 5px; }
+  #v2nav .v2-nav-btn { padding: 9px 2px; font-size: 11.5px; text-align: center; white-space: nowrap; }
+  #v2nav .v2-nav-btn.active::before { left: 50%; top: auto; bottom: 2px; width: 14px; height: 2px; margin: 0 0 0 -7px; }
+  #v2main { padding: 18px 20px 26px; }
+  #v2rail { padding: 18px 16px 22px 0; }
+  .v2face[data-face="library"].active { grid-template-columns: minmax(0, 1fr); grid-template-areas: "hero" "import" "history" "cache" "local"; }
+  .v2face[data-face="overlay"].active { grid-template-columns: minmax(0, 1fr); grid-template-areas: "hero" "addr" "preview" "lyric" "info"; }
+  .v2face[data-face="ops"].active { grid-template-columns: minmax(0, 1fr); grid-template-areas: "hero" "test" "black" "demo" "log"; }
+  .v2face[data-face="settings"].active { max-width: none; }
 }
 
-/* ---------------------------------------------------------------------------
-   行的操作菜单（右键）—— 2026-10-24：行内不再常驻按钮，全部收进这里
-   --------------------------------------------------------------------------- */
+/* ------------------------------------------------------------------ 右键菜单 */
 #v2ctx {
   position: fixed;
   z-index: 9999;
-  min-width: 176px;
+  min-width: 184px;
   max-width: 320px;
-  padding: 5px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  box-shadow: 0 14px 36px rgba(0, 0, 0, .5);
-  font-size: 13px;
+  padding: 6px;
+  border: 1px solid #2d4052;
+  border-radius: 12px;
+  background: #111b25;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, .52), inset 0 1px 0 rgba(255, 255, 255, .035);
   color: var(--text);
+  font: 13px/1.5 var(--v2-sans);
 }
 #v2ctx[hidden] { display: none; }
-#v2ctx .hd {
-  padding: 5px 9px 6px;
-  color: var(--dim);
-  font-size: 11px;
-  line-height: 1.35;
-  border-bottom: 1px solid var(--line);
-  margin-bottom: 4px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-#v2ctx .it {
-  display: block;
-  width: 100%;
-  padding: 7px 9px;
-  text-align: left;
-  background: none;
-  border: 0;
-  border-radius: 6px;
-  color: var(--text);
-  font-size: 13px;
-  cursor: pointer;
-}
-#v2ctx .it:hover { background: rgba(126, 231, 255, .13); }
-#v2ctx .it.danger { color: var(--err); }
-#v2ctx .it.danger:hover { background: rgba(248, 113, 113, .14); }
-#v2ctx .it.off { color: var(--dim); cursor: default; }
+#v2ctx .hd { margin-bottom: 4px; padding: 6px 9px 7px; overflow: hidden; border-bottom: 1px solid var(--v2-line-soft); color: #8196aa; font-size: 11px; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+#v2ctx .it { display: block; width: 100%; padding: 8px 9px; border: 0; border-radius: 7px; background: none; color: #d4e1ed; font-size: 13px; text-align: left; cursor: pointer; }
+#v2ctx .it:hover { background: rgba(111, 216, 234, .11); }
+#v2ctx .it.danger { color: #ff9c9c; }
+#v2ctx .it.danger:hover { background: rgba(248, 113, 113, .13); }
+#v2ctx .it.off { color: #6f8498; cursor: default; }
 #v2ctx .it.off:hover { background: none; }
-#v2ctx .sep { height: 1px; margin: 4px 6px; background: var(--line); }
+#v2ctx .sep { height: 1px; margin: 4px 6px; background: var(--v2-line-soft); }

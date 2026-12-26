@@ -68,68 +68,107 @@ src/
     commands.js          /api/command 的指令分发（HTTP → Engine）
     logbus.js            运行日志总线（五级 + 分类 + 环形缓冲 + 落盘）
     server.js            本地 HTTP + SSE 服务、/stream/* 代理
+    port-guard.js        绑定失败自救：清理残留进程 / 系统保留段诊断
+    user-playlists.js    用户歌单纯逻辑（排序 / 去重 / 复制合并 / M3U）
+    playlist-sync.js     网易云歌单增量对比与令牌应用
+    download-ledger.js   缓存下载任务账本（四态）
+    library-diagnostics.js 缓存 / 本地库只读诊断与残渣清理候选
     selftest.js          测试中心（检查项数量见下方「测试分层」）
     sources/
       local.js           本地曲库（递归扫描 / ffprobe 元数据 / 旁车歌词 / 白名单）
       netease-browser.js 借 Electron 登录态会话取直链（"浏览器急兑"）
 
   renderer/              ★ 全是普通网页，不依赖打包器
-    control.html         控制台：**/console 新外壳与 / 旧版面共用这一份 DOM**
+    control.html         控制台：/console 唯一页面与卡片 DOM（旧版面已移除）
     overlay.html         直播姬用的透明歌词叠加层
     player.html          隐藏窗口里的 <audio> 本体
     logs.html            运行日志 / 状态窗口（独立窗口，不进主控制台）
     assets/*.js|css      对应界面的脚本与样式（control.js 是控制台主逻辑）
-    assets/ui/           控制台「面」模块：shell.js（新外壳）+ face-*.js（五个面）
+    assets/ui/           控制台「面」模块：shell.js（统一外壳）+ face-*.js（各功能面）
+                         + audio-fx*.js（声音处理界面）+ curation*.{js,css}（已收录 / 歌单）
                          + lit.js（lit-html 加载器）
     assets/vendor/       vendored lit-html 3.3.3（BSD-3，同源加载 —— CSP 禁 CDN）
 ```
 
-规模：`src/` 约 22.0k 行 JS（41 个文件），最大单文件 `src/main/engine.js`（4.3k 行），
-其次 `src/renderer/assets/control.js`（1.9k 行）。
+规模：`src/` 约 29.8k 行 JS（不含 vendor 约 51 个文件），最大单文件 `src/main/engine.js`（约 5.3k 行），
+其次 `src/renderer/assets/control.js`（约 2.1k 行）；这些数字只用于量级参考。
 
 ---
 
-## 控制台有两套版面（`/console` 新外壳 + `/` 旧版面）
+## 控制台：统一暗色外壳（旧版面已移除）
 
-0.7.0 起控制台默认打开 `http://127.0.0.1:<port>/console`，而旧的单列版面仍然
-原样保留在 `/`，两份**共用同一份 `control.html` 与同一批 id/事件绑定**：
+控制台只有一个入口：`/console`（`src/renderer/control.html`）。旧版单列分页、`/` 旧界面、
+「旧版界面」入口、`NEKOFM_CONTROL_PAGE` 分叉及其 v1 DOM/CSS/JS 已全部删除；访问 `/` 会
+302 到 `/console` 并保留查询串，Electron 控制窗口恒定加载 `/console`。
 
-| 路径 | 谁在管版面 | 用途 |
-|---|---|---|
-| `/console`（默认） | `assets/ui/shell.js` 接管：左侧导航 + 舞台 + 恒在右栏的队列 | 日常使用 |
-| `/` | `assets/control.js` 里的 `layoutShell`：五个页签分页 | 逃生门（新版出问题时仍能改到每一张卡） |
+- **外壳**：`assets/ui/shell.js` 建左侧导航、舞台与队列，并按 `FACES` 把卡片分到
+  七个面：直播台 / 已收录曲目 / 曲库管理 / 歌单 / 叠加层 / 审核诊断 / 设置（设置钉底部）。
+  直播台是双列卡片台；直播台以外的原生面为全宽单列流，标题、主操作、卡片栅格由
+  `shell.css` 按 `:has()` 归位。**队列右栏只在直播台显示**；已收录与歌单使用各自的整页面板。
+  `collection` 与 `playlists` 是 `mount:true` 的整页新面，分别挂到 `#v2mount-collection`
+  与 `#v2mount-playlists`，不占用旧卡片前缀表；其他卡片仍按 h2 前缀归一。面记住在
+  `localStorage.nekofm.face`，失效值回落到直播台。
+- **外观**：控制台固定暗色，不再提供明暗切换；启动时清掉旧 `nekofm.theme` 偏好键，避免残留误导排查。
+  外壳与内容共用深色底、卡片和控件体系；已收录与歌单的 `curation.css` 只保留暗色调色板。
+  歌单的 `theme` 字段仍是单张歌单的主题色选择，与旧界面明暗主题无关。
+- **已收录曲目**：`assets/ui/face-collection.js` + `curation.css` + `curation-kit.js`。
+  数据来自 `listSaved`（`config.savedPlaylist`），保留原始 1 起下标供 `playSaved({from})`
+  与移出使用；统计、搜索、来源/缓存筛选、排序、网格/列表视图都只在渲染层做视图变换，不改配置。
+  右键「保存到已收录曲目」是唯一保存动作；详情抽屉内的单曲/批量动作复用原有命令。
+  已收录页另有「批量选择」模式：`S.selection.ids` 按原始下标保存选择，跨搜索、筛选、排序与网格/列表切换保留；
+  点选与全选只切换卡片/行的选中类与计数，不重建结果区或重新加载封面。加入歌单复用现有 `openPicker`（`songs` 为选中的歌曲快照），
+  已有歌单与新建歌单两条路径最终都走 `addToPlaylist` 去重；完成或退出后清空选择。详情抽屉采用不透明深色渐变面板与半透明遮罩，不使用实时背景模糊。
+  已收录页为固定头部 + 独立滚动结果区：标题、统计、筛选工具条、结果计数与批量操作条是 `.nkc-page` 的不可收缩子项，
+  只有 `.nkc-results`（曲目网格 / 列表与页脚来源、危险操作）设置 `min-height:0` 并内部滚动，`#v2mount-collection` 不外滚；
+  `max-width:860px` 或 `max-height:620px` 时恢复外层滚动，避免固定区挤掉曲目可视高度。
+- **历史封面纠正**：网易云收藏里的朴素 `p1..4.music.126.net/<数字>/<数字>.jpg` 地址已失效，且哈希反推会命中无关占位图。
+  `engine.repairLegacyNeteaseCovers()` 启动时按歌曲 ID 向网易云查询真实封面并缓存到内存映射，`coverUrlFor` 优先返回该地址；
+  不把上游地址持久化写回配置，离线或查询失败时显示占位图，不显示修复前的错图。
+- **歌单**：`assets/ui/face-playlists.js` 管多歌单总览、详情、创建/重命名/描述/主题色、从已收录
+  添加（去重）、批量移除/移动/复制、拖拽与键盘手动排序、自动排序立即保存、复制/合并、M3U
+  导入导出，以及「直播闲时播放」设置。内部仍用保存接口名 saved/savedPlaylist，用户可见措辞统一为
+  「收录 / 已收录 / 已收录曲目」。
 
-想强制回到旧版面：启动前设环境变量 `NEKOFM_CONTROL_PAGE=/`（`src/main/index.js`
-的 `controlPage`）。两个版面互相都有入口：旧版面播放器栏上的「新界面 →」常驻；
-新版导航底部的「旧版界面」可以在「设置 · 界面」卡里关掉
-（存在浏览器 `localStorage.nekofm.legacyEntry`，**不进配置文件** —— 这是界面偏好，
-不该跟着直播配置走）。
+### 已收录与歌单的数据边界
 
-`shell.js` 只做三件事，**不重新实现任何功能**：① 按 h2 标题把 20+ 张卡分到五个面
-（直播台 / 曲库 / 叠加层 / 审核诊断 / 设置，设置钉在导航底部）；② 建「叠加层地址」
-「说明」「界面」这类只在新版才有意义的卡；③ 记住上次所在的面
-（`localStorage.nekofm.face`）。分面表 `FACES` 是**前缀匹配、长的先试**，新增卡片
-必须登记，否则会静默掉进「审核诊断」—— `test/shell-faces.test.js` 就是防这个的回归网。
+- `config.savedPlaylist` 是**已收录曲目**；`config.userPlaylists` 是独立的**用户歌单**：
+  `{ id, name, description, theme, createdAt, updatedAt, songs: [{ entryId, addedAt, song }] }`。
+  歌单条目保存完整 `song` 深拷贝，从已收录移除不会级联删除，删除歌单也不影响已收录或其他歌单。
+  同一歌单按 `dedupeKeyOf(song)` 去重保留首次，跨歌单允许重复；写操作由主进程校验后落盘。
+- 逻辑在纯 Node 模块 `src/main/user-playlists.js`，engine 暴露 list/create/update/delete、
+  add/remove/reorder/sort/copy/merge/move、M3U 导入导出与 playPlaylist/queuePlaylist；命令层经
+  `src/main/commands.js` 接线，写成功才 `saveConfig`。孤儿缓存清理的保留集合包含已收录、收藏、
+  当前播放**和用户歌单快照**，不能把只存在于歌单里的在线曲缓存误删。
+- M3U 导入第一版只还原**本机绝对路径音频**；远端曲条目导出为 `#NEKOFM` 注释以便说明来源，
+  再导入时跳过远端条目并在返回的 `skipped` 中如实报告，不伪造在线曲。M3U 跨来源不回写；
+  0.9.0 的增量同步只支持网易云源歌单 → 用户歌单的同源增量（见下），不做跨来源 Diff 或后台定时同步。
 
-面的**功能**在 `assets/ui/face-*.js` 里，契约是 `window.__nekofmFaces.<面>(ctx)`
-返回一个对象（`ctx` 带 `$ / api / log / on / esc / toast` 等）：`face-live`（队列 / 点歌 /
-传输 / 直播状态）、`face-library`（已保存 / 已播放 / 本地曲库 / 歌单导入 / 缓存）、
-`face-overlay`（叠加层预览与两个表单）、`face-account`（网易云登录）、
-`face-ops`（自测 / 演练）。**模块没加载时宿主会 `log('error', …)` 响亮报错**，
-而不是让按钮静默失效。
+### 直播闲时与手动播放解耦
 
-列表的 DOM 用 `lit-html` 的模板 patch（`assets/ui/lit.js` 把 vendored 的 ESM 挂成
-`window.__nekofmLit`）：拿不到就跳过这一帧、等 `nekofm:lit-ready` 事件再重画，
-绝不假设它已经就绪。队列行与「已保存」行的行内操作收进了右键菜单
-（`window.__nekofmCtxMenu`，只有 `location.pathname === '/console'` 启用）——
-这是列宽纪律的一部分：常驻 5 个按钮会在宽列表里吃掉约 380px，在 344px 的队列栏里
-更是把一行挤成三层。
+- `config.idle`：`{ enabled, scope: 'all_collected' | 'playlists', playlistIds: [],
+  avoidRecent, shuffle }`。旧 `{ source, playlistId }` 读入时迁移为 `all_collected`。
+  「全部已收录曲目」= savedPlaylist；「指定歌单」= 按 playlistIds 顺序做并集并按 dedupeKey 首次去重。
+- 进入直播只把 `idle.enabled` 置真，**不再覆盖**用户选择的目标；目标为空时明确警告按空池处理，
+  不回退到全部已收录。歌单增删改/排序后序列签名失效，下一首起按最新歌单生效；删除歌单会清理对它的
+  配置引用（仅指定歌单范围），已收录与其他歌单不受影响。
+- 手动播放（playSaved / playPlaylist）走独立手动序列与游标，**不改 config.idle**；队列有歌时队列优先，
+  手动序列不会被闲时自动接管。直播中正在播观众点歌时仍由 playSavedGuard 拒绝抢播。
+- 顺序/单曲/随机、avoidRecent 与黑名单过滤继续由同一套闲时序列实现生效。
 
-**版本号只有一条来源**：主进程 `APP_VERSION = app.getVersion()`（回落读
-`package.json`，再回落 `'unknown'`），由 `statePayload()` 拼进 `/api/state` 与每次 SSE
-广播（`{ ...engine.state(), version }`）—— **不塞进 `engine.state()`**（Engine 是纯业务层，
-版本是外壳的事），也不在渲染层写死。`tools/headless.js` 用同一个字段名，所以命令行
-和界面看到的版本一致。「关于」卡只是把这个字段显示出来。
+### 声音处理链（VoiceFox 借鉴）
+
+- `assets/ui/audio-fx.js` 是纯规则：5 段均衡器（lowshelf 80Hz / peaking 250Hz、1kHz、4kHz / highshelf 12kHz，增益 ±12dB 步进 0.5dB）、淡入淡出（0–3000ms，默认淡入 250 / 淡出 180）与静态响度归一化（只读曲目真实 ReplayGain/LUFS 标签，目标参考 −16 LUFS，增益限制 −15…+6dB 并做峰值保护；无标签保持 0dB）。`normalizeAudioFx` 把任意输入收敛成合法配置；`TokenGuard` 让旧淡出令牌失效后不能再改新曲增益。
+- `player.js` 在播放核心窗把 Web Audio 链接成 `source → analyser` 与 `agcGain → EQ×5 → loudGain → fadeGain → volGain → muteGain → destination`；EQ 在 AGC 之后，响度与淡入淡出都是独立 GainNode，不写音量/静音/动态音量读数。新曲/抢占立即换源再淡入，淡出只用于暂停。配置存 `config.player.audioFx`，控制台「设置 → 声音处理」与底栏音量旁的常驻「EQ」快捷面板（`audio-fx-ui.js` 动态创建 `#eqQuickPanel`，两个入口共用同一份 `S.cfg/update/doSave`）经 `setConfig` 防抖写入，播放核心约 2 秒轮询并幂等热应用，不打断播放。**预热 / 下一首 URL 预解析 / 双缓冲未实现**；当前是单 audio 链的快速换源+淡入，不是样本级无缝，也不是跨曲听感强制统一；听感需真人手动验收。
+
+### 控制台提示与缓存开关
+
+- `shell.js` 的 `__nekofmShowToast(ok, text)` 是 v2 唯一可见提示出口：`body#nkToasts`（`aria-live="polite"`，最多 4 条，成功约 3.6 秒、失败约 5.2 秒），位置在底栏上方（`bottom:190px`）不遮播放控件。`curation-kit.js` 的新页 toast 与 `face-library.js` 经 `__nekofmToast` 汇入；`control.js` 的 `log` 除写旧隐藏 `#log` 外也送可见提示，所以旧按钮不会只写日志像没反应。
+- `control.js` 的 `clientLog` 只写主进程日志，不经 `engine.notify` 回灌 `state.notices`；一次动作只由统一可见出口提示一次。`cache.setEnabled(on)` 同步使 `stats()` 摘要缓存失效；曲库管理开关防重入，保存请求期间禁用，按返回的真实配置回写 checkbox，失败回滚并提示。
+
+### 增量同步与下载账本（VoiceFox 借鉴）
+
+- `src/main/playlist-sync.js`：`playlistSyncPreview` 只读拉取网易云源歌单并与目标用户歌单对比，返回 added/existing/removed/unmatched/invalidRemote、映射与 `confirmToken`，不建目标不落盘不推基线。`playlistSyncApply` 必须持令牌并重新拉取重算，源或目标变化返回 `PLAN_CHANGED`；只追加新增完整快照并去重，不覆盖本地条目、远端移除不删本地。截断或缺 ID 视为不完整，不报告 removed、不推进基线。链接与基线在 `config.playlistSync.links`；首次同名目标复用、显式换目标重新绑定；写入失败回滚。仅支持网易云歌单，不做后台定时同步或跨进程锁。
+- `src/main/download-ledger.js` + `cache.js`：下载任务历史在缓存目录 `ledger/downloads.json`（不写 config），四态 `pending/ok/failed/interrupted`，最多 2000 条；启动将遗留 pending 标为 interrupted。`listDownloads` 只读，`cleanupDownloadTasks` 预览拿令牌后只清账本记录（不碰音频/残渣，pending 不可清，ok 须显式），与 `cleanupLibraryResidue` 令牌不通用。`diagnoseLibrary` 汇总账本分组，损坏报 `LEDGER_CORRUPT`。
 
 ---
 
@@ -144,10 +183,11 @@ src/
 
 推论：**关闭这个窗口不等于停止播放**，关闭 = 隐藏（销毁会导致音频消失）。
 
-**这个 `<audio>` 外面套了一层 Web Audio 图**（2026-10-13 加动态音量时引入）：
+**这个 `<audio>` 外面套了一层 Web Audio 图**（2026-10-13 加动态音量时引入，0.9.0 加入声音处理节点）：
 `createMediaElementSource` 之后分成两路 —— 一路接 `AnalyserNode` 量电平（量的是**加增益之前**
 的源电平，否则增益一动、测量跟着动，成自我循环），另一路依次经
-**用户音量增益 → 动态音量增益 → 静音增益** 到输出。三条由此而来的约束：
+**动态音量 `agcGain` → 五段 EQ（`BiquadFilter` × 5） → 静态响度 `loudGain` → 淡入淡出 `fadeGain`
+→ 用户音量 `volGain` → 静音 `muteGain`** 到输出（各节点规则见「声音处理链」）。三条由此而来的约束：
 
 - **`element.volume` 恒定钉在 1，用户音量由图里的增益节点施加**：`element.volume` 作用在
   **音频图之前**（实测：`element.volume=0.1` 时分析器量到的电平比 1.0 时低 20 dB），
@@ -232,21 +272,15 @@ Electron 默认写 `%APPDATA%`，本项目在启动时用 `app.setPath('userData
 
 ### 端口：以"真的绑上了哪个"为准
 
-`AppServer.start()` 在首选端口被占用时会依次试 +1、+2，但**必须用
-`server.address().port` 作为结果**，不能用"这次尝试的端口号"：
-每次 `listen()` 都会注册一个 `once('listening')` 回调，真正绑成功那一刻，
-之前失败尝试的回调会被**一并唤起**（各自带着自己那个没绑上的端口号）。
+`server.start()` **只绑定一次**，失败就交出真实错误码（`EADDRINUSE` / `EACCES` 等），
+不再静默尝试 +1 漂移端口；实际监听地址始终以绑定结果为准。
+`config.server.port` 是首选端口"意图"，另一次临时接管得到的新端口**不写回配置**。
 
-踩过的后果（2026-09-26）：`start()` resolve 出被占用的端口 →
-`engine.serverBase` 指向**另一个进程** → 取流/封面/歌词代理地址全打错端口；
-内置测试中心也拿它发请求（表现成莫名其妙的 403，排查绕了不少路）。
-
-**0.7.0 起：漂移后的端口不写回配置。** 配置里的 `server.port` 是"意图"
-（起始端口），不是"事实"。以前的写法在绑定成功后直接 `config.server.port = port`
-并落盘 —— 只要某次 37821 被别的程序占了一下，你填进直播姬的叠加层地址就被
-**永久改掉**，之后每次开播都是黑屏，而配置里已经看不出原始值。
-现在只在 `port !== config.server.port` 时打一行 warn，让人知道"这次跑在别的端口，
-叠加层地址要跟着改"，配置保持原样。
+**0.8.2 起的绑定失败自救链**（`port-guard.js` + `index.js`）：占用者是自己的残留 `NekoFM.exe`
+时结束它后重试；落在 winnat 动态保留段时尝试重启 winnat 释放（可能弹一次 UAC）；
+管理员静态排除段不动系统，直接给原因。救不回来时不留下无窗口进程，而是弹窗说明原因并给出
+本次实际可用的叠加层 / 信息卡片地址；用户选「用新端口继续」才临时换端口，选「退出」就干净退出。
+换端口后直播姬里的两个浏览器源地址要同步修改；启动期任何异常都写 `data/logs.txt`、弹错误框并退出。
 
 ### 运行日志总线（`src/main/logbus.js`）
 
@@ -349,7 +383,7 @@ Electron（UA / UA-CH 全套伪装、多个 Chromium 版本都试过）与 Node 
   把"收到了哪些 op、哪些 CMD"摊开；25 秒没有任何帧会提示"消息类型（DM）未开通"，
   每 60 秒打一行长连统计。没有这些，长连"活着但没数据"和"根本没连上"分不出来。
 
-详见 [CONFIGURATION.md](CONFIGURATION.md#2-b站bilibili) —— 那里写了两种模式的
+详见 [CONFIGURATION.md](CONFIGURATION.md#4-b站bilibili) —— 那里写了两种模式的
 能力边界和开放平台凭证的申请步骤。
 
 ---
@@ -358,14 +392,13 @@ Electron（UA / UA-CH 全套伪装、多个 Chromium 版本都试过）与 Node 
 
 | 层 | 入口 | 是否联网 | 说明 |
 |---|---|---|---|
-| 单元 | `npm test` | 否 | 歌词解析 / 队列 / 黑名单 / 本地 / 播放器状态机 / 封面状态 / **开播轮询（room-watch）** |
+| 单元 | `npm test` | 否 | 静态版面（shell-faces）/ 用户歌单 / 本地元数据 / 库诊断 / 歌单增量同步 / 下载账本 / 歌词解析 / 队列 / 黑名单 / 本地 / 播放器状态机 / 封面状态 / 开播轮询（room-watch）；`renderer-audio-fx.test.js` 为单独脚本，当前不在 `npm test` 链中 |
 | 端到端 | `npm run test:e2e` | 否（有联网预检） | 点歌 → 取流 → 歌词 → SSE → 代理 → 演练 → 安全 |
 | 测试中心 | `npm run test:center` | 否 | 与界面里「测试中心」同一份清单，**共 91 项**（离线 71 / 联网 20） |
 | 联网 | `npm run test:live`、`npm run test:center:net` | 是 | 打真实接口，需要网络与（部分项）登录态 |
 | 冒烟 | `npm run smoke` | 否 | 启动 Electron → 查 DOM（含日志窗口）→ 自动退出 |
 
-另有一条**纯静态**的版面回归网 `test/shell-faces.test.js`（不含在 `npm test` 之外，
-是它的一部分）：解析 `control.html` 的卡片与 `shell.js` 的 `FACES`，断言每张卡都有
+另有一条**纯静态**的版面回归网 `test/shell-faces.test.js`（不是额外命令，是 `npm test` 的第一步，0.9.0 为 19 项）：解析 `control.html` 的卡片与 `shell.js` 的 `FACES`，断言每张卡都有
 h2、都归到某个面、标题不陈旧、不跨面重复、卡片总数守恒 —— 加一张卡忘记登记面，
 它当场就红（否则那张卡会静默消失在「审核诊断」里）。
 

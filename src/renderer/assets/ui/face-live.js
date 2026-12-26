@@ -10,7 +10,7 @@
  *
  * 契约同 face-ops.js / face-overlay.js / face-account.js / face-library.js：
  *   - 只往 window.__nekofmFaces 挂一个 init(ctx)，不碰 DOM 结构、不改宿主内部变量
- *   - ctx 只有 { $, api, log, on, esc, toast, getState, mkKeepButton }
+ *   - ctx 只有 { $, api, log, on, esc, toast, getState, mkKeepButton, ... }
  *   - init 返回宿主还需要主动调用的方法（renderQueue / highlightMode）
  *   - 模块缺席时宿主必须响亮报错（见 control.html 的接线注释）
  */
@@ -48,7 +48,7 @@
       if (!d.ok) return;
       queueView = { current: d.current || null, items: d.items || [], total: d.total || 0 };
     }
-    // 宿主 renderState 与旧版面的页签切换都要能主动拉一次
+    // 宿主 renderState 与曲库面的动作都要能主动拉一次
     window.__nekofmRefreshQueue = refreshQueue;
 
     /**
@@ -60,11 +60,11 @@
      * （实测被反馈）。用签名比较，只有队列真的变了才重画。
      */
     /**
-     * 队列行的**动作定义（唯一真相）**。
-     * v2 把它喂给右键菜单，v1 直接把节点挂到行上 —— 同一份逻辑，两种落点。
-     * 为什么两条路并存：v1 是回滚保底面，冻结不动；v2 走 lit 模板（行内零控件）。
+     * 队列行的**动作定义（唯一真相）**：只喂给右键菜单（openCtx）。
+     * 返回的按钮只是动作载体，不进 DOM —— 列表行内保持零控件。
      */
     const BL_OPTS = [['song', '这首歌'], ['keyword', '标题关键词'], ['artist', '歌手'], ['bvid', 'BV号']];
+    const KEEP_TITLE = '保存到「已收录曲目」，开播时作为闲时播放的来源';
 
     function buildQueueActs(it) {
       const top = document.createElement('button');
@@ -98,10 +98,10 @@
         if (r.ok) log('info', `已拉黑（${sel.options[sel.selectedIndex].textContent}）：${it.name}`);
       };
 
-      // 加入已保存（闲时）列表 —— 队列里的好歌可以留到下一场
+      // 保存到已收录曲目 —— 队列里的好歌可以留到下一场
       const keep = mkKeepButton({
         saved: it.saved,
-        title: '加入「已保存播放列表」，开播时作为闲时歌单循环播放',
+        title: KEEP_TITLE,
         // 队列项没有 song 字段（精简版 `_brief`），要用 key 回查
         onAdd: () => api({ action: 'savedAdd', key: it.key }),
       });
@@ -138,8 +138,8 @@
      */
     function paintQueueLit(ul, cur, items) {
       const { html, render, nothing } = window.__nekofmLit;
-      // 首次由 lit 接管时，容器里可能还留着第一帧（lit 未加载时）legacy 拼的行 ——
-      // render() 是**追加**不是替换，不先清一次同一个行会出现两份。
+      // 首次由 lit 接管时，容器里可能还留着第一帧（lit 未加载时）纯 DOM 拼的行 ——
+      // 先清一次，保证同一行不会出现两份。
       if (!ul.__litOwned) { ul.textContent = ''; ul.__litOwned = true; }
 
       const rows = [];
@@ -185,7 +185,7 @@
             if (!cur0) return;
             const keep = mkKeepButton({
               saved: cur0.saved,
-              title: '加入「已保存播放列表」，开播时作为闲时歌单',
+              title: KEEP_TITLE,
               onAdd: () => api({ action: 'savedAdd', key: cur0.key, uname: cur0.uname }),
             });
             ctxMenu.openCtx(e.clientX, e.clientY,
@@ -227,67 +227,62 @@
       const items = qv.items || [];
       const cur = qv.current;
 
-      /* 队列行：新外壳下整行的控件都进右键菜单（见 control.js 顶部 __nekofmCtxMenu 的注释）。
-         这两行必须在「正在播放」那一行之前，那个分支也要用它。 */
-      const ctxMenu = window.__nekofmCtxMenu;
-      const v2 = !!(ctxMenu && ctxMenu.isV2());
+      /* 唯一渲染路径：lit 已就绪走 patch（节点复用，10Hz 不重建）；
+         lit 还没到（type=module，比 classic script 晚）时先用纯 DOM 占位，
+         `nekofm:lit-ready` 到达后立即用同一份队列数据重画。行内零控件，动作只在右键菜单。 */
+      _lastQueue = { cur, items };
+      if (window.__nekofmLit && typeof window.__nekofmLit.render === 'function'
+        && typeof window.__nekofmLit.html === 'function') {
+        paintQueueLit(ul, cur, items);
+      } else {
+        paintQueuePlain(ul, cur, items);
+      }
+    }
 
-      /* v2 + lit 已就绪：走 patch，不重建。
-         lit 复用节点 ⇒ 「重建把 mousedown/mouseup 之间的按钮换掉」不再发生，
-         下面那套 qSig 签名比较与 busy（下拉展开时不重画）在 v2 侧不再需要。 */
-      if (v2 && window.__nekofmLit && window.__nekofmLit.render) { paintQueueLit(ul, cur, items); return; }
-
-      const qSig = (cur ? cur.key : '-') + '|' + items.map((it) => it.key + ':' + it.uname).join(',');
-      // 用户正在这一列里操作（比如原生下拉展开着）时一律不重画 ——
-      // 原生下拉一旦被重建就会立刻收起，看起来像"点了菜单自己收回去"（实测被反馈）
-      const busy = ul.contains(document.activeElement) && document.activeElement.tagName === 'SELECT';
-      if (busy || ul.dataset.sig === qSig) return;
-
-      ul.dataset.sig = qSig;
-      ul.innerHTML = '';
+    /** lit 未就绪时的纯 DOM 占位（textContent，无 innerHTML）。 */
+    function paintQueuePlain(ul, cur, items) {
+      ul.textContent = '';
+      ul.__q = { cur, items };
+      const mk = (tag, cls, text) => {
+        const el = document.createElement(tag);
+        if (cls) el.className = cls;
+        if (text != null) el.textContent = String(text);
+        return el;
+      };
       if (cur) {
-        const li = document.createElement('li');
-        li.className = 'q-current';
-        const owner = cur.uname ? `<span class="by">${esc(cur.uname)}</span>` : '';
-        // 正在放的那首可能不在待播列表里（从「已播放」回退 / 手动播了队列之外的歌单）
-        // —— 如实说明一句，免得用户以为列表丢歌
+        const li = mk('li', 'q-current');
+        li.dataset.cur = '1';
+        li.appendChild(mk('span', 'idx', '▶'));
+        li.appendChild(mk('span', 'nm', cur.name)).title = cur.name || '';
         const where = !cur.outsideQueue ? '正在播放'
           : (cur.outsideKind === 'idle' ? '正在播放（列表之外的歌单）' : '正在播放（从已播放回退）');
-        li.innerHTML = `<span class="idx">▶</span><span class="nm" title="${esc(cur.name)}">${esc(cur.name)}</span>`
-          + `<span class="by">${where}${cur.artistText ? ' · ' + esc(cur.artistText) : ''}</span>${owner}`;
-        const keep = mkKeepButton({
-          saved: cur.saved,
-          title: '加入「已保存播放列表」，开播时作为闲时歌单',
-          // 发 key 而不是 song：队列项的状态是精简版（`_brief`），**没有完整 song 对象** ——
-          // 原来发 `cur.song`（undefined）于是"点了永远不生效"（2026-09-26 修）
-          onAdd: () => api({ action: 'savedAdd', key: cur.key, uname: cur.uname }),
-        });
-        // 只剩 v1 会走到这里（v2 已在上面 return）：行内保留「加入已保存」按钮
-        li.appendChild(keep);
+        li.appendChild(mk('span', 'by', where + (cur.artistText ? ' · ' + cur.artistText : '')));
+        if (cur.uname) li.appendChild(mk('span', 'by', cur.uname));
         ul.appendChild(li);
       }
       if (!items.length) {
-        const li = document.createElement('li');
-        li.innerHTML = '<span class="tip">队列为空，等弹幕点歌或在上方点歌</span>';
+        const li = mk('li');
+        li.appendChild(mk('span', 'tip', '队列为空，等弹幕点歌或在上方点歌'));
         ul.appendChild(li);
       }
       items.forEach((it) => {
-        const li = document.createElement('li');
-        const owner = it.uname ? `<span class="by">${esc(it.uname)}</span>` : '';
-        li.innerHTML = `<span class="idx">${it.position}</span><span class="nm" title="${esc(it.name)}">${esc(it.name)}</span>`
-          + `<span class="by">${esc(it.artistText || '')}</span>${owner}`;
-
-        // 动作定义只有一份（buildQueueActs），v1 这里只是把节点挂到行上
-        const a = buildQueueActs(it);
-        li.appendChild(a.top);
-        li.appendChild(a.blWrap);
-        li.appendChild(a.blk);
-        li.appendChild(a.keep);
-        li.appendChild(a.rm);
-
+        const li = mk('li');
+        li.dataset.pos = String(it.position);
+        li.appendChild(mk('span', 'idx', it.position));
+        li.appendChild(mk('span', 'nm', it.name)).title = it.name || '';
+        li.appendChild(mk('span', 'by', it.artistText || ''));
+        if (it.uname) li.appendChild(mk('span', 'by', it.uname));
         ul.appendChild(li);
       });
     }
+
+    // lit 是 type=module，到达晚于本模块：到了就把队列按最新数据重画一次
+    let _lastQueue = null;
+    window.addEventListener('nekofm:lit-ready', () => {
+      const ul = $('queue');
+      if (!ul || !_lastQueue) return;
+      try { paintQueueLit(ul, _lastQueue.cur, _lastQueue.items); } catch (e) { console.error('[live] lit ready 重画队列失败', e); }
+    });
 
     // ------------------------------------------------------------------ 点歌 / 检索
     /** 把服务端返回的失败原因**明确显示出来**（以前失败是完全静默的，用户以为界面坏了） */
@@ -496,7 +491,7 @@
       const r = await api({ action: 'togglePlay' });
       const d = (r && r.result) || {};
       if (d.did === 'nothing_to_play') {
-        log('info', '还没有在播的歌 —— 先在「点歌」里点一首，或用列表页的「播放已保存歌单」开始');
+        log('info', '还没有在播的歌 —— 先在「点歌」里点一首，或到「已收录曲目」页点「播放全部」开始');
       }
     });
     on('btnSkip', 'click', () => api({ action: 'skip', uname: '控制台' }));
@@ -534,23 +529,26 @@
       const p = $('livePill'); const b = $('btnToggleLive');
       if (p) { p.textContent = isOn ? '直播中' : '未直播'; p.className = 'pill ' + (isOn ? 'ok' : 'off'); }
       if (b) b.textContent = isOn ? '结束直播' : '开始直播';
-      // 直播中：已保存歌单固定作为闲时歌单 → 屏蔽"单独播放"
+      // 直播中：闲时播放由「歌单 → 直播闲时播放」的设置接管 → 屏蔽"单独播放整份已收录"，
+      // 手动点某一首 / 歌单仍可播（不影响闲时目标）。
       const pb = $('btnPlaySaved');
       if (pb) {
         pb.disabled = isOn;
-        pb.title = isOn ? '直播中：「已保存播放列表」固定作为闲时歌单（当前列表放空后自动接着放）' : '未直播：把它当本地歌单直接播放';
+        pb.title = isOn
+          ? '直播中：进入闲时后按「歌单 → 直播闲时播放」的设置自动接着放，不能单独播放'
+          : '未直播：直接播放全部已收录曲目';
       }
       const hint = $('playSavedHint');
       if (hint) {
         hint.textContent = isOn
-          ? '直播中：它作为闲时歌单自动接着放，不能单独播放'
-          : '未直播时可直接播放';
+          ? '直播中：闲时播放按「歌单 → 直播闲时播放」的设置自动接着放，不能单独播放'
+          : '未直播时可直接播放全部已收录曲目';
       }
       const stat = $('liveStat');
       if (stat) {
         stat.textContent = isOn
-          ? `正在直播 · 已保存 ${n} 首作为闲时歌单`
-          : `未直播 · 已保存 ${n} 首`;
+          ? `正在直播 · 已收录 ${n} 首`
+          : `未直播 · 已收录 ${n} 首`;
       }
     }
 
@@ -558,7 +556,7 @@
       const r = await api({ action: 'setStreaming', on: isOn });
       const d = (r && r.result) || {};
       paintLive(d.streaming != null ? d.streaming : isOn, d.saved);
-      // 已保存列表的刷新归曲库面管（这边只要结果一致，不去碰它的渲染）
+      // 已收录页面与闲时选择器的刷新归各自的模块管（这边只广播"直播状态变了"）
       if (window.__nekofmSyncSaved) window.__nekofmSyncSaved();
     }
     if ($('btnToggleLive')) $('btnToggleLive').onclick = async () => {

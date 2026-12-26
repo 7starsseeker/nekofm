@@ -191,6 +191,21 @@ const DEFAULT_CONFIG = {
     imported: [], // [{id, name, cover, trackCount, importedAt, lastQueuedAt}]
   },
 
+  /**
+   * 网易云歌单 → 用户歌单的增量同步映射/基线（独立于旧的 playlists.imported）。
+   * links["netease:<sourceId>"] = {
+   *   source, sourceId, sourceName, targetPlaylistId,
+   *   baseline: { ids:[dedupeKey...], items:{[key]:{name, artist}}, capturedAt } | null,
+   *   mapping: { [key]: { entryId, addedAt, name, artist } },
+   *   createdAt, updatedAt, lastAppliedAt
+   * }
+   * baseline 只在完整同步（未截断、无无法识别条目）时推进；mapping 指向本地条目。
+   */
+  playlistSync: {
+    version: 1,
+    links: {},
+  },
+
   // 我的收藏（可当闲时歌单的音源）
   favorites: [], // [{song, addedAt}]
 
@@ -217,13 +232,14 @@ const DEFAULT_CONFIG = {
   },
 
   /**
-   * 闲时歌单：没有点歌任务时自动播它，避免冷场。
-   * source: netease(已导入歌单) | local(本地曲库) | favorites(我的收藏)
+   * 直播闲时：没有点歌任务时自动播它，避免冷场。
+   * all_collected = 全部已收录曲目；playlists = playlistIds 选中的用户歌单并集。
+   * 旧版 { source, playlistId } 读入时迁移为 all_collected。
    */
   idle: {
     enabled: false,
-    source: 'netease',
-    playlistId: '',
+    scope: 'all_collected',
+    playlistIds: [],
     shuffle: true,
     /** 最近 N 首不重复（防止随机到刚放过的） */
     avoidRecent: 10,
@@ -420,6 +436,12 @@ const DEFAULT_CONFIG = {
      * 听感档位。要更响/更轻就改它（界面上的输入框，范围 -40 ~ 0）。
      */
     autoGain: { enabled: false, targetDb: -16 },
+    /** 声音处理：EQ 默认关闭即直通；淡入淡出/响度默认开启，由播放核心和设置页共用归一规则。 */
+    audioFx: {
+      eq: { enabled: false, preset: 'flat', gains: [0, 0, 0, 0, 0] },
+      fade: { enabled: true, inMs: 250, outMs: 180 },
+      loudness: { enabled: true },
+    },
   },
 };
 

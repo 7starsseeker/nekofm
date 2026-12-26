@@ -182,19 +182,28 @@
 
 | 段 | 作用 |
 |---|---|
-| `server` | 本地服务端口/地址，默认 `127.0.0.1:37821`。这里写的是**起始端口**：被占用会自动 +1（看启动日志），而且**不会把换过的端口写回本文件**（0.7.0 起）—— 一次临时占用不该永久改掉你填进直播姬的叠加层地址 |
+| `server` | 本地服务端口/地址，默认 `127.0.0.1:37821`。这里是首选端口，**被占用不会静默 +1**：0.8.2 起先释放自己的残留进程 / 处理系统保留段，救不回来时弹窗给出本次实际端口，由你选「用新端口继续」或退出；临时换的端口**不写回本文件**，换端口后要同步改直播姬里的两个浏览器源地址 |
 | `queue` | 队列上限、每人上限、冷却、去重窗口、`danmakuSkip.ownOnly`（观众能否切自己的歌） |
 | `commands` | 弹幕指令词表，按直播间习惯改（如把「点歌」改成「来一首」） |
 | `blacklist` | 黑名单规则，四种粒度：`song` / `keyword` / `artist` / `bvid` |
 | `playlists` | 已导入的网易云歌单记录 |
-| `favorites` | 我的收藏（可当闲时歌单音源） |
+| `favorites` | 我的收藏（独立列表；不再是闲时音源选项） |
 | `lyrics` | `banned`：被你判为「歌词配错」、**禁止再自动匹配**的曲目（见下） |
-| `savedPlaylist` | 「已保存播放列表」，下播自动存、开播当闲时歌单 |
+| `savedPlaylist` | **已收录曲目**的内部保存字段（保留旧字段名兼容）；歌曲完全相同的重复项只留首次。`idle.scope=all_collected` 时全部作为闲时曲池 |
+| `userPlaylists` | 用户歌单数组，与已收录独立。每项 `{ id, name, description, theme, createdAt, updatedAt, songs: [{ entryId, addedAt, song }] }`；`song` 是完整快照，从 `savedPlaylist` 移除不级联，删除歌单不影响已收录或其他歌单。同名（忽略大小写与首尾空白）会被拒绝；同一歌单按 `dedupeKey` 去重保留首次，跨歌单可重复 |
 | `playback` | 只有播放模式（`order` / `repeat-all` / `repeat-one` / `shuffle`） |
-| `idle` | 闲时歌单设置 |
+| `idle` | 直播闲时：`{ enabled, scope: 'all_collected' \| 'playlists', playlistIds, avoidRecent, shuffle }`。旧 `{ source, playlistId }` 读入时迁移为 `all_collected`；`playlistIds` 与 `scope` 无关地保留用户选择，已删除的歌单 id 自动清理。进入直播只打开 `enabled`，不覆盖目标；手动点播不改这里 |
 | `overlay` | 叠加层样式：主题、字体/对齐、字号/最小字号、四边安全区、长句优先单行、颜色、描边、底板、行数、翻译/罗马音开关、信息栏；底部歌词条的独立外观见 `strip*` 键 |
-| `player` | 输出设备（`deviceId` / `deviceLabel`，供 `setSinkId`）、音量 `volume` / 静音 `muted`、歌词提前量 `prerollMs`、动态音量 `autoGain`（`enabled` / `targetDb`） |
+| `player` | 输出设备（`deviceId` / `deviceLabel`，供 `setSinkId`）、音量 `volume` / 静音 `muted`、歌词提前量 `prerollMs`、动态音量 `autoGain`（`enabled` / `targetDb`）、声音处理 `audioFx`（`{ eq:{enabled,preset,gains[5]}, fade:{enabled,inMs,outMs}, loudness:{enabled} }`；预设 id：`flat / pop / rock / jazz / classical / bass / vocal / electronic / custom`；缺省按原声 / 淡入 250ms、淡出 180ms / 响度开处理，但只有曲目带真实标签才产生非零增益） |
 | `demo` | 演练模式素材开关 |
+
+**声音处理（`player.audioFx`）**：`{ eq:{enabled:false,preset:'flat',gains:[0,0,0,0,0]}, fade:{enabled:true,inMs:250,outMs:180}, loudness:{enabled:true} }`。EQ 预设 `flat / pop / rock / jazz / classical / bass / vocal / electronic / custom`，增益每段 −12…+12dB 步进 0.5；淡入淡出 0…3000ms；响度是静态增益（−15…+6dB，参考 −16 LUFS），只对带真实响度标签的本地曲生效，无标签/在线曲保持 0dB。控制台可从「设置 → 声音处理」或底栏音量旁常驻「EQ」快捷面板修改同一字段（`getConfig` / `setConfig`，约 700ms 防抖写入）；快捷面板支持开关、预设、拖动五段（自动切 `custom`）与恢复平直，完整设置入口保留淡入淡出/响度。播放核心约 2 秒内热读应用，不新增主进程命令。**预热/下一首预解析/双缓冲未实现**，不承诺样本级无缝。
+
+**网易云歌单增量同步（`playlistSync`，仅命令接口，控制台暂无入口）**：`{ version:1, links:{ "netease:<sourceId>": { source, sourceId, sourceName, targetPlaylistId, baseline:{ids,items,capturedAt}|null, mapping:{[dedupeKey]:{entryId,addedAt,name,artist}}, createdAt, updatedAt, lastAppliedAt } } }`。`playlistSyncPreview` 只读、不写此字段；`playlistSyncApply` 成功后写入目标映射/基线与 `lastAppliedAt`。只追加新增完整快照，远端移除不删本地；拉取不完整时不报 removed、不推进基线。
+
+**下载任务账本（仅命令接口，控制台暂无入口）**：位于缓存目录 `ledger/downloads.json`（**不写 config**），记录 `pending / ok / failed / interrupted` 四态，最多 2000 条；重启时遗留 `pending` 归为 `interrupted`，不宣称可续传。`listDownloads` 只读；`cleanupDownloadTasks` 默认只预览，需当前候选 `confirmToken` 才移除账本记录（默认只清 failed/interrupted，ok 须显式指定，pending 永不清），不会删磁盘上的音频或缓存残渣。`diagnoseLibrary` 的缓存段附带账本分组；账本损坏报 `LEDGER_CORRUPT`，不伪造空历史。
+
+**本地元数据索引与诊断（诊断/清理仅命令接口，控制台暂无入口）**：`data/index/local-library.json` 是派生缓存，不属于配置；按规范化路径与 `size:mtimeMs` 复用，删除后会自动重建。`local.issues` 只读地暴露 ffprobe 缺失 / 探测失败 / 目录不可读等扫描问题。缓存与本地库诊断分别经命令 `diagnoseLibrary`（可选 `deep: true`，同步全量哈希，大曲库会阻塞主进程，默认 quick）与 `cleanupLibraryResidue`；清理默认 dry-run，只返回候选与 `confirmToken`，真正删除要同时传 `dryRun:false` 和与当前候选集一致的令牌。允许清理的只有 8 类派生残渣：`partialPart / corruptSidecar / orphanSidecar / orphanBin / corruptLyric / corruptIndex / corruptCover / orphanCover`；未知分类、缺失引用、孤儿音频与哈希不符条目不在自动清理白名单。
 
 **`overlay` 里和歌词排版相关的键**：
 

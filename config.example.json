@@ -94,6 +94,10 @@
   "playlists": {
     "imported": []
   },
+  "playlistSync": {
+    "version": 1,
+    "links": {}
+  },
   "favorites": [],
   "savedPlaylist": [],
   "playback": {
@@ -101,8 +105,8 @@
   },
   "idle": {
     "enabled": false,
-    "source": "netease",
-    "playlistId": "",
+    "scope": "all_collected",
+    "playlistIds": [],
     "shuffle": true,
     "avoidRecent": 10
   },
@@ -175,6 +179,27 @@
     "autoGain": {
       "enabled": false,
       "targetDb": -16
+    },
+    "audioFx": {
+      "eq": {
+        "enabled": false,
+        "preset": "flat",
+        "gains": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "fade": {
+        "enabled": true,
+        "inMs": 250,
+        "outMs": 180
+      },
+      "loudness": {
+        "enabled": true
+      }
     }
   }
 }

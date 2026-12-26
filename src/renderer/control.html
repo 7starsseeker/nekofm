@@ -23,18 +23,19 @@
     display: grid; grid-template-columns: 1fr; grid-template-rows: auto auto 1fr;
     height: 100vh; overflow: hidden;
   }
-  header {
+  /* 只命中旧壳的直接子级；新面里的语义 <header class="nkc-head"> / <footer> 不能被旧壳元素选择器污染。 */
+  body > header {
     grid-column: 1 / -1; display: flex; align-items: center; gap: 14px;
     padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel);
   }
-  header h1 { font-size: 15px; margin: 0; color: var(--accent); font-weight: 700; display: flex; align-items: center; gap: 7px; }
+  body > header h1 { font-size: 15px; margin: 0; color: var(--accent); font-weight: 700; display: flex; align-items: center; gap: 7px; }
   /* 顶栏 logo = 应用图标同一份素材（源文件见 src/main/index.js 的 APP_ICON） */
-  header h1 .app-logo { width: 20px; height: 20px; border-radius: 5px; display: block; }
+  body > header h1 .app-logo { width: 20px; height: 20px; border-radius: 5px; display: block; }
   .pill { font-size: 12px; padding: 2px 10px; border-radius: 999px; background: #1b2430; border: 1px solid var(--line); }
   .pill.ok { background: #10331f; color: #86efac; }
   .pill.off { background: #33131b; color: #fca5a5; }
-  main { overflow: auto; padding: 14px; display: flex; flex-direction: column; gap: 14px; }
-  aside { overflow: auto; padding: 14px; border-left: 1px solid var(--line); background: #121820; display: flex; flex-direction: column; gap: 14px; }
+  body > main { overflow: auto; padding: 14px; display: flex; flex-direction: column; gap: 14px; }
+  body > aside { overflow: auto; padding: 14px; border-left: 1px solid var(--line); background: #121820; display: flex; flex-direction: column; gap: 14px; }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
   .card > h2 { font-size: 13px; margin: 0 0 10px; color: var(--dim); font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
@@ -133,17 +134,7 @@
   input[type=range] { flex: 1 1 120px; }
   .swatch { width: 30px; height: 26px; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: #101720; }
 
-  /* ---------------------------------------------------------------- 分页 */
-  .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 12px; }
-  .tab {
-    font: inherit; font-size: 13px; padding: 7px 14px; cursor: pointer; border-radius: 8px 8px 0 0;
-    background: #131a24; color: var(--dim); border: 1px solid #1b2430; border-bottom: 0;
-  }
-  .tab:hover { color: var(--fg); }
-  .tab.active { background: var(--card); color: var(--fg); border-color: var(--accent); }
-  .tab .cnt { font-size: 11px; opacity: .7; margin-left: 4px; }
-  [data-panel] { display: none; }
-  [data-panel].active { display: block; }
+  /* 旧版分页 #tabs / [data-panel] 已随 v1 界面移除；导航由 assets/ui/shell.js 构建。 */
 
   /* ---------------------------------------------------- 底部固定播放器 */
   /* 底部固定区 = 播放器栏 + 歌词条。两个高度都做成变量，开关歌词时一起让位 */
@@ -158,15 +149,17 @@
     position: fixed; left: 0; right: 0; bottom: 0; z-index: 101;
     height: var(--strip-h);
     /*
-     * 用 **grid 三列 `1fr auto 1fr`** 而不是 flex。
+     * 用 **grid 三列** 而不是 flex：左右两列用同一个宽度变量，歌词列才数学上居中。
+     * 变量由 control.js 按右侧按钮的实测宽度写入（文案在「歌词配错 ✕」与
+     * 「恢复自动匹配」之间切换，宽度会变）。fallback 190px 保证脚本没跑时也不塌。
      *
-     * 为什么：flex 下三个子项基宽各不相同（空占位 / 歌词块 / 收起按钮），
-     * 歌词块会被推到偏右 —— 用户实测指出"没放正中间，偏右了"。
-     * grid 里左右两列是**同一个尺寸定义**，宽度必然相等，
-     * 所以中间那列**数学上必然居中**，而且不用去猜"收起"按钮有多宽。
+     * 2026-12-26 修用户反馈的「超长歌词时按钮竖排」：旧写法
+     * `minmax(0,1fr) auto minmax(0,1fr)` 把 auto 给了歌词列 —— 歌词 nowrap 的
+     * max-content 无限长，两边 1fr 被挤到 0；右侧按钮没有 nowrap 只能逐字换行。
+     * 现在歌词列是 minmax(0,1fr)（可收缩 + 行内 ellipsis），按钮列等宽固定且不换行。
      */
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    grid-template-columns: var(--ls-tools-w, 190px) minmax(0, 1fr) var(--ls-tools-w, 190px);
     align-items: center;
     gap: 10px;
     padding: 6px 16px 8px;
@@ -176,8 +169,7 @@
     transition: height .18s ease;
   }
   .lyric-strip[hidden] { display: none; }
-  /* min-width:0 是关键：不加的话 grid 会自动采用"内容最小宽度"当轨道下限，
-     右侧那列（有按钮）就会比左侧宽 → 又不居中了。 */
+  /* min-width:0 让歌词列可以被压缩，超长句由 .ls-line 的 ellipsis 截断。 */
   .ls-body { min-width: 0; text-align: center; line-height: 1.25; }
   /*
    * 外观**跟随叠加层的歌词设置**（`--ls-*` 由 control.js 的 applyStripStyle 同步）。
@@ -223,10 +215,11 @@
   .ls-none { font-size: 12px; opacity: .45; }
   .ls-side { min-width: 0; }
   .lyric-strip .ls-tools {
-    min-width: 0; overflow: hidden;
+    min-width: max-content; overflow: visible;
     display: flex; align-items: center; justify-content: flex-end; gap: 6px;
   }
-  .lyric-strip .ls-tools button { font-size: 12px; padding: 2px 8px; }
+  /* 按钮文字一律不换行、不参与压缩 —— 否则窄列里每个字各占一行（实测过）。 */
+  .lyric-strip .ls-tools button { font-size: 12px; padding: 2px 8px; white-space: nowrap; flex: none; }
   /* 底部歌词条设置浮层：固定在歌词条上方、靠右，不参与 grid，也不会被裁切。
      只在歌词条展开时由 control.js 打开；保存/取消/收起歌词条都会隐藏。 */
   .ls-panel {
@@ -305,11 +298,9 @@
      由控件按自己的宽度决定（它只有几十像素，不需要让位）。 */
   @media (max-width: 1120px) { .pb-meta { flex: 0 1 96px; } .pb-line2 { display: none; } }
 </style>
-<!--
-  新版外壳（段1 方案 B）：只在 `/console` 生效，`/` 完全不加载它的逻辑。
-  它**不改任何卡片标记、不动任何 id**，只把现有卡片重新分堆到"面"里，
-  并把大段说明折叠起来。老版面是它的保底：窗口指回 `/` 即回到原样。
--->
+<!-- 新面（已收录曲目 / 歌单 / 直播闲时播放）与主题覆盖：严格限定在 .nk-newpage 内 -->
+<link rel="stylesheet" href="/assets/ui/curation.css" />
+<!-- 唯一控制台外壳：左侧导航 + 卡片分面 + 新面挂载点 + 主题切换 -->
 <link rel="stylesheet" href="/assets/ui/shell.css" />
 </head>
 <body>
@@ -335,17 +326,8 @@
 </div>
 
 <main>
-  <!--
-    分页导航。页签内容由 JS 按卡片标题归位（见 control.js 的 TAB_OF_CARD），
-    这样新增卡片只要在这里补一条映射即可，不用改结构。
-  -->
-  <nav class="tabs" id="tabs">
-    <button class="tab active" data-tab="queue">当前播放列表 <span class="cnt" id="cntQueue">0</span></button>
-    <button class="tab" data-tab="played">已播放 <span class="cnt" id="cntPlayed">0</span></button>
-    <button class="tab" data-tab="saved">已保存播放列表 <span class="cnt" id="cntSaved">0</span></button>
-    <button class="tab" data-tab="blacklist">已拉黑 <span class="cnt" id="cntBlack">0</span></button>
-    <button class="tab" data-tab="more">其余功能</button>
-  </nav>
+  <!-- 导航（直播台 / 曲库 / 已收录曲目 / 歌单 / 叠加层 / 审核诊断 / 设置）由 shell.js 构建；
+       已收录曲目与歌单两面的整页内容分别由 face-collection.js / face-playlists.js 渲染。 -->
 
   <!-- 直播状态：只有「直播中 / 未直播」两种状态 -->
   <div class="card" id="liveCard">
@@ -356,13 +338,14 @@
       <span id="liveStat" class="tip"></span>
     </div>
     <div class="tip">
-      切到「直播中」时，「已保存播放列表」作为<b>闲时歌单</b> —— 当前列表放空后自动接着放；
-      有人点歌时它会<b>立刻让位</b>给点歌队列。<br />
+      切到「直播中」时，<b>直播闲时播放</b>自动启用：按「歌单」页里「直播闲时播放」设定的目标
+      （全部已收录曲目，或指定歌单）在当前列表放空后自动接着放；
+      有人点歌时它会<b>立刻让位</b>给点歌队列，手动播放不会改掉闲时目标。<br />
       <b>弹幕只在「直播中」时接收与执行</b>：切到直播中会自动连弹幕（按 `bilibili.autoConnect`），
       切回「未直播」<b>立即停止接收弹幕</b>，点歌/切歌这类指令也不再有反应。<br />
       平时想试歌？用下面的<b>点歌框</b>（那条路不经过弹幕，什么时候都能用），
       或用「注入弹幕」验证指令链路。<br />
-      「已保存播放列表」是<b>手动维护</b>的：想留哪首就点它旁边的「加入已保存」，
+      「已收录曲目」是<b>手动维护</b>的：想留哪首就点它旁边的「保存到已收录曲目」，
       下播<b>不会</b>自动往里写（也不会清掉你已有的）。
     </div>
   </div>
@@ -428,13 +411,13 @@
       <input id="plLimit" type="number" value="0" min="0" max="2000" style="width:84px" title="0 = 取全部（推荐）" />
     </div>
     <div class="row">
-      <button id="btnPlImport" class="primary">导入到「已保存播放列表」</button>
+      <button id="btnPlImport" class="primary">导入到「已收录曲目」</button>
       <button id="btnPlImportQueue">导入并整单排进当前队列</button>
       <button id="btnMyPl">我的歌单</button>
     </div>
     <div class="tip">
       支持纯数字 ID、网页链接、手机分享短链（<code>163cn.tv/…</code>）。导入时自动过一遍黑名单。<br />
-      <b>默认导入到「已保存播放列表」</b>（不打断正在播/正在排的点歌）；想立刻整单排进当前队列，用右边那个按钮。
+      <b>默认导入到「已收录曲目」</b>（不打断正在播/正在排的点歌）；想立刻整单排进当前队列，用右边那个按钮。
     </div>
     <div id="importedList" class="log"></div>
     <div id="plList" class="log"></div>
@@ -539,49 +522,9 @@
     </div>
   </div>
 
-  <!-- 已保存播放列表 -->
-  <div class="card">
-    <h2>已保存播放列表 <span id="savedCount" class="tip"></span></h2>
-    <div class="tip">
-      <b>未直播</b>时：它就是一张可以直接播放的<b>本地歌单</b>（播放模式、上一首/下一首全都生效）。<br />
-      <b>直播中</b>时：它固定作为<b>闲时歌单</b> —— 当前播放列表放空后自动接着放；
-      有人点歌时立刻让位给点歌队列。<br />
-      内容来自：歌单导入（默认落这里）、列表项上的「加入已保存」、以及下面的来源按钮。
-    </div>
-    <div class="row">
-      <button id="btnPlaySaved" class="primary">播放已保存歌单</button>
-      <span id="playSavedHint" class="tip">未直播时可直接播放</span>
-    </div>
-    <ul id="savedList" class="q scroll"></ul>
-    <div class="row" style="margin-top:8px">
-      <button id="btnQueueSaved" title="把整份已保存曲目排进当前队列（正在播放的那首不会重复排 —— 它已经在放了）">整份排进当前队列</button>
-      <button id="btnClearSaved">清空已保存</button>
-    </div>
-    <div class="row" style="margin-top:8px">
-      <label class="lbl">从其他来源加入：</label>
-      <button id="btnSavedFromFav">我的收藏</button>
-      <button id="btnSavedFromLocal">本地曲库</button>
-      <span class="tip">无论来源，一视同仁汇入这个列表（歌单导入已在上面那个卡片里）</span>
-    </div>
-  </div>
-
-  <!-- 闲时歌单 -->
-  <div class="card">
-    <h2>闲时歌单</h2>
-    <div class="row">
-      <label class="tip"><input id="idleEnabled" type="checkbox" /> 无点歌任务时自动播放</label>
-      <span id="idleStat" class="tip"></span>
-    </div>
-    <div class="row">
-      <label class="tip"><input id="idleShuffle" type="checkbox" /> 随机顺序</label>
-      <label class="lbl">近期不重复</label><input id="idleAvoid" type="number" min="0" max="100" style="width:70px" />
-      <button id="btnSaveIdle" class="primary">保存</button>
-    </div>
-    <div class="tip">
-      <b>闲时播放的内容就是「已保存播放列表」</b> —— 不管歌来自网易云歌单、本地曲库还是收藏，
-      都先「加入已保存」，再由这一个列表统一充当闲时歌单。队列空了就自动接着播，点歌一进来就会盖过它。
-    </div>
-  </div>
+  <!-- 「已收录曲目」与「直播闲时播放」不再是这里的卡片（v1 的旧卡片已整体下线）：
+       前者是独立面 face-collection.js（#btnPlaySaved / #playSavedHint 等 id 都在它渲染的页面里），
+       后者在「歌单」面 face-playlists.js 的「直播闲时播放」视图。 -->
 
   <!-- 媒体缓存 -->
   <div class="card">
@@ -592,10 +535,10 @@
     </div>
     <!-- 批量操作（2026-09-26）：避免一条一条点 -->
     <div class="row">
-      <button id="btnCachePrefetchSaved" title="把「已保存播放列表」里所有在线曲目预先下载下来，直播时完全不吃网（后台串行跑，不影响当前播放）">批量缓存已保存列表</button>
+      <button id="btnCachePrefetchSaved" title="把「已收录曲目」里所有在线曲目预先下载下来，直播时完全不吃网（后台串行跑，不影响当前播放）">批量缓存已收录曲目</button>
       <button id="btnCachePrefetchHist" title="把「已播放」里的在线曲目预先下载下来">批量缓存已播放</button>
       <button id="btnCacheClearLyrics" title="只删歌词缓存、保留音频。适合歌词配错想重新匹配时用 —— 音频几十 MB 要重下，歌词删了几乎零代价">只清歌词</button>
-      <button id="btnCacheDropOrphans" title="删掉「缓存里有、但不在已保存播放列表 / 收藏里」的曲目。直播间随手点的歌大多是一次性的，留着只会把 2GB 塞满、再被 LRU 挤掉你常听的那批。正在播放的那首会自动跳过。">清理非已保存缓存</button>
+      <button id="btnCacheDropOrphans" title="删掉「缓存里有、但不在已收录曲目 / 收藏里」的曲目。直播间随手点的歌大多是一次性的，留着只会把 2GB 塞满、再被 LRU 挤掉你常听的那批。正在播放的那首会自动跳过。">清理非已收录缓存</button>
       <button id="btnCacheClear" title="音频 + 歌词一起清">清空全部缓存</button>
       <span id="cacheBusy" class="tip"></span>
     </div>
@@ -610,8 +553,8 @@
       <b>不会写到 C 盘</b>；想放别的大盘上就换一个目录（换目录不会删除旧文件）。</div>
     <div class="tip">首次播放仍走远端直链（不卡声音），后台落盘；下次点同一首直接读本地，
       不受直链过期影响。<b>45 秒试听片段不会缓存</b>。</div>
-    <div class="tip">下面每一条都可以单独 <b>删缓存</b>；「已播放」「已保存」列表里的每一行也都有
-      <b>缓存 / 删缓存</b> 按钮（已缓存的会显示绿色角标）。</div>
+    <div class="tip">下面每一条都可以单独 <b>删缓存</b>；「已收录曲目」里的每一首在详情里都有
+      <b>缓存音频 / 缓存歌词</b> 操作（已缓存的会显示状态小标记）。</div>
     <div class="tip" id="cacheListInfo"></div>
     <ul id="cacheList" class="q" style="max-height:420px;overflow:auto"></ul>
 
@@ -699,6 +642,20 @@
     <div class="tip" id="devHint">当前：系统默认</div>
     <div class="tip">把输出选到 VoiceMeeter 的音乐通道（如 <code>Voicemeeter Aux Input</code> / <code>CABLE Input</code>），好处是游戏声与音乐声互不干扰。选择会被记住，重启后自动恢复。</div>
     <div class="tip">底部歌词条的字体、字号、颜色、描边不在这里 —— 展开歌词条后点右侧的「设置 ⚙」。</div>
+  </div>
+
+  <!-- 声音处理（均衡 / 淡入淡出 / 本地曲静态响度）：表单由 assets/ui/audio-fx-ui.js 按 audio-fx.js 的预设动态生成。
+       真正的 Web Audio 节点在播放核心窗 player.js；配置保存在 config.player.audioFx。 -->
+  <div class="card" id="cardAudioFx">
+    <h2>声音处理</h2>
+    <div id="afxRoot" class="afx-root">
+      <div class="tip">均衡器、淡入淡出、本地曲响度归一化都在播放核心窗的 Web Audio 链上生效（见下方「播放核心」的输出设备说明）。改动会自动写入配置，约 2 秒内应用到正在播放的曲目，不打断播放。</div>
+      <div id="afxBody" class="afx-body"><div class="afx-loading">正在读取声音处理设置…</div></div>
+      <div class="afx-savebar">
+        <span id="afxSaveState" class="afx-save-state" role="status" aria-live="polite"></span>
+        <span id="afxErr" class="afx-err" role="alert" hidden></span>
+      </div>
+    </div>
   </div>
 
   <!-- 叠加层设置 -->
@@ -989,6 +946,9 @@
   <div class="pb-right" id="pbRight">
     <button id="btnFavorite" title="收藏">☆ 收藏</button>
     <button id="btnLyricStrip" title="显示/隐藏底部歌词条（当播放器用时看词）">歌词</button>
+    <!-- EQ 快捷设置：与「设置 → 声音处理」的均衡器共用同一份 player.audioFx 配置。 -->
+    <button id="btnEqQuick" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="eqQuickPanel"
+            title="均衡器快捷设置（播放核心约 2 秒内应用）">EQ <span id="eqQuickBadge" class="eqq-badge">关</span></button>
     <!-- 音量：竖刻度按钮 + 悬停弹出的竖条（/shared/volume-dial.js）。
          2026-10-13 用户要求把「喇叭图标 / 百分比 / 动态音量状态」三个按钮并成一个：
          **点击按钮＝静音开关**，悬停＝展开竖条，动态音量的开关与 dB 读数收进面板。
@@ -1092,8 +1052,15 @@
 <script src="/assets/ui/face-account.js"></script>
 <script src="/assets/ui/face-library.js"></script>
 <script src="/assets/ui/face-live.js"></script>
+<!-- 已收录曲目 / 歌单（含直播闲时播放）新面：依赖 window.NkCuration；挂在 window.__nekofmFaces 上，
+     由 shell.js 建好挂载点后调用。必须排在 control.js 与 shell.js 之前。 -->
+<script src="/assets/ui/curation-kit.js"></script>
+<script src="/assets/ui/face-collection.js"></script>
+<script src="/assets/ui/face-playlists.js"></script>
+<script src="/assets/ui/audio-fx.js"></script>
+<script src="/assets/ui/audio-fx-ui.js"></script>
 <script src="/assets/control.js"></script>
-<!-- 新版外壳：必须排在 control.js 之后（要等它把卡片搬进页签后再重新分堆） -->
+<!-- 唯一控制台外壳：必须排在 control.js 之后（control.js 会先建好/绑定卡片，逻辑不再有 v1 分支） -->
 <script src="/assets/ui/shell.js"></script>
 <!-- lit-html 加载器：ESM，必须用 type="module"（vendor 里那份是纯 ESM）。
      module 一律 defer ⇒ 它一定在所有 classic 脚本之后执行，所以渲染侧不能

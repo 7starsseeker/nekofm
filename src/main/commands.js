@@ -207,10 +207,114 @@ function createCommandHandler({ engine, saveConfig = () => {}, hooks = {}, onCon
       // ------------------------------------------------ 闲时歌单
       case 'setIdle': {
         const r = engine.setPlayModeIdle(cmd.patch || {});
-        saveConfig(engine.config);
+        if (r && r.ok) saveConfig(engine.config);
         return r;
       }
       case 'getIdle': return { ok: true, idle: engine.config.idle || { enabled: false } };
+
+      // ------------------------------------------------ 用户歌单（多歌单管理）
+      // 与 savedPlaylist / 旧的 config.playlists（网易云导入）完全独立。
+      case 'listPlaylists': return engine.listPlaylists();
+      case 'getPlaylist': return engine.getPlaylist(cmd.id);
+      case 'createPlaylist': {
+        const r = engine.createPlaylist({ name: cmd.name, description: cmd.description, theme: cmd.theme, songs: cmd.songs });
+        if (r && r.ok) saveConfig(engine.config);
+        return r;
+      }
+      case 'updatePlaylist': {
+        const r = engine.updatePlaylist({ id: cmd.id, name: cmd.name, description: cmd.description, theme: cmd.theme });
+        if (r && r.ok) saveConfig(engine.config);
+        return r;
+      }
+      case 'deletePlaylist': {
+        const r = engine.deletePlaylist(cmd.id);
+        if (r && r.ok) saveConfig(engine.config);
+        return r;
+      }
+      case 'addToPlaylist': {
+        const r = engine.addToPlaylist(cmd.id, cmd.songs);
+        if (r && r.ok) saveConfig(engine.config);
+        return r;
+      }
+      case 'removeFromPlaylist': {
+        // 契约：entryIds?: string[] 或 entryId?: string（单删）；未知 entryId 忽略，返回实际 removed 数
+        const input = cmd.entryIds !== undefined ? { entryIds: cmd.entryIds } : { entryId: cmd.entryId };
+        const r = engine.removeFromPlaylist(cmd.id, input);
+        if (r && r.ok) saveConfig(engine.config);
+        return r;
+      }
+      case 'reorderPlaylist': {
+        const r = engine.reorderPlaylist(cmd.id, cmd.order);
+        if (r && r.ok) saveConfig(engine.config);
+        return r;
+      }
+      case 'sortPlaylist': {
+        const r = engine.sortPlaylist(cmd.id, cmd.by, cmd.dir);
+        if (r && r.ok) saveConfig(engine.config);
+        return r;
+      }
+      case 'copyPlaylist': {
+        const r = engine.copyPlaylist(cmd.id, cmd.name);
+        if (r && r.ok) saveConfig(engine.config);
+        return r;
+      }
+      case 'mergePlaylists': {
+        const r = engine.mergePlaylists(cmd.ids, cmd.name, !!cmd.deleteSources);
+        if (r && r.ok) saveConfig(engine.config);
+        return r;
+      }
+      case 'movePlaylistEntries': {
+        const r = engine.movePlaylistEntries(cmd.fromId, cmd.toId, cmd.entryIds);
+        if (r && r.ok) saveConfig(engine.config);
+        return r;
+      }
+      case 'exportPlaylistM3u': return engine.exportPlaylistM3u(cmd.id);
+      case 'importPlaylistM3u': {
+        const r = engine.importPlaylistM3u(cmd.content, cmd.name);
+        if (r && r.ok) saveConfig(engine.config);
+        return r;
+      }
+      // -------------------------------------------------- 网易云歌单 → 用户歌单：Diff 预览 / 确认增量同步
+      /**
+       * playlistSyncPreview: {input?|url?|sourceId?, targetId?, targetName?}
+       *   只读，不调用 saveConfig；返回 diff 与 confirmToken。
+       * playlistSyncApply: 同上 + confirmToken（必填，来自刚完成的预览）
+       *   重新拉取并核对令牌，只做增量添加；成功后 saveConfig 持久化映射与基线。
+       */
+      case 'playlistSyncPreview': return engine.previewPlaylistSync({
+        input: cmd.input != null ? cmd.input : (cmd.url != null ? cmd.url : cmd.sourceId),
+        sourceId: cmd.sourceId,
+        targetId: cmd.targetId,
+        targetName: cmd.targetName,
+      });
+      case 'playlistSyncApply': {
+        const r = await engine.applyPlaylistSync({
+          input: cmd.input != null ? cmd.input : (cmd.url != null ? cmd.url : cmd.sourceId),
+          sourceId: cmd.sourceId,
+          targetId: cmd.targetId,
+          targetName: cmd.targetName,
+          confirmToken: cmd.confirmToken,
+        });
+        if (r && r.ok) saveConfig(engine.config);
+        return r;
+      }
+      /** 手动从用户歌单播放：与 playSaved 同一套守卫/立刻回执/最新一次赢语义，但不改 idle */
+      case 'playPlaylist': {
+        const pl = engine.getPlaylist(cmd.id);
+        if (!pl || !pl.ok) return pl && pl.ok === false ? pl : { ok: false, msg: '歌单不存在' };
+        const guard = engine._manualPlaybackGuard ? engine._manualPlaybackGuard() : null;
+        if (guard) return guard;
+        const total = (pl.playlist.songs || []).length;
+        if (!total) return { ok: false, msg: `歌单「${pl.playlist.name}」是空的，先添加歌曲再播放` };
+        const from = Math.max(1, Math.min(Number(cmd.from) || 1, total));
+        const p = engine.playPlaylist({ id: cmd.id, from: Number(cmd.from) || 1 })
+          .then((r) => {
+            if (r && !r.ok) engine.notify('warn', r.msg || `播放歌单「${pl.playlist.name}」失败`);
+            return r;
+          });
+        return fireAndForget(p, cmd, '已开始播放', { from: Number(cmd.from) ? from : 0, total, id: cmd.id });
+      }
+      case 'queuePlaylist': return engine.queuePlaylist({ id: cmd.id, clearFirst: !!cmd.clearFirst });
 
       // ------------------------------------------------ 直播状态 / 列表页
       /** 开播/下播：下播存列表，开播把已保存列表当闲时歌单 */
@@ -259,7 +363,7 @@ function createCommandHandler({ engine, saveConfig = () => {}, hooks = {}, onCon
             if (r && r.ok) { try { saveConfig(engine.config); } catch { /* 忽略 */ } }
             // 异步阶段才发现的失败（比如那一行被黑名单滤掉、取不到可播曲目）
             // 回执早就发出去了，只能走 notify 让用户看得见 —— 绝不能静默。
-            else if (r && !r.ok) engine.notify('warn', r.msg || '播放「已保存播放列表」失败');
+            else if (r && !r.ok) engine.notify('warn', r.msg || '播放「已收录曲目」失败');
             return r;
           });
         /**
@@ -374,7 +478,13 @@ function createCommandHandler({ engine, saveConfig = () => {}, hooks = {}, onCon
        */
       case 'clientLog': {
         const text = String(cmd.text || '').slice(0, 2000);
-        if (text) engine.notify(cmd.level === 'error' ? 'warn' : (cmd.level || 'info'), text);
+        const level = cmd.level === 'error' ? 'warn' : (cmd.level || 'info');
+        if (text) {
+          // 只入主进程日志，不再 notify 回 state.notices：控制台已经本地显示过这条提示，
+          // 回声会被轮询当作新通知再冒一次泡，导致「已播放记录本来就是空的」等提示成双。
+          if (typeof engine.logEvent === 'function') engine.logEvent(level, text);
+          else if (typeof engine.log === 'function') engine.log(`[${level}] ${text}`);
+        }
         return { ok: true };
       }
       /** 只清歌词、保留音频（音频几十 MB 要重下，歌词删了几乎零代价） */
@@ -418,11 +528,11 @@ function createCommandHandler({ engine, saveConfig = () => {}, hooks = {}, onCon
         return r;
       }
       case 'cacheToggle': {
-        engine.cache.enabled = cmd.enabled !== false;
-        engine.config.cache = { ...(engine.config.cache || {}), enabled: engine.cache.enabled };
+        const enabled = engine.cache.setEnabled(cmd.enabled !== false);
+        engine.config.cache = { ...(engine.config.cache || {}), enabled };
         saveConfig(engine.config);
         engine.emit('change');
-        return { ok: true, enabled: engine.cache.enabled };
+        return { ok: true, enabled };
       }
 
       // ------------------------------------------------ 点歌
@@ -741,7 +851,46 @@ function createCommandHandler({ engine, saveConfig = () => {}, hooks = {}, onCon
         const t = await engine.local.scan({ force: true });
         return { ok: true, count: t.length };
       }
-      case 'localSearch': return { ok: true, results: engine.local.search(cmd.keyword || '', cmd.limit || 30) };
+      case 'localSearch': return {
+        ok: true,
+        results: engine.local.search(cmd.keyword || '', cmd.limit || 30).map((t) => ({
+          ...t, source: 'local', cover: engine.coverUrlFor({ ...t, source: 'local' }),
+        })),
+      };
+
+      // ------------------------------------------------ 本地库 / 缓存诊断（只读 + 确认清理）
+      /** 只读诊断：缓存/封面残渣、完整性、本地曲库问题。不改任何文件 */
+      case 'diagnoseLibrary': return engine.diagnoseLibrary({ deep: cmd.deep === true });
+      /**
+       * 清理派生残渣：默认（或 dryRun!==false）只预览并返回 confirmToken；
+       * 用户确认后传 dryRun:false + confirmToken 才真正删除。
+       * 可选 categories 限制分类（见 library-diagnostics.CLEANUP_CATEGORIES）。
+       */
+      case 'cleanupLibraryResidue': return engine.cleanupLibraryResidue({
+        dryRun: cmd.dryRun !== false,
+        categories: cmd.categories,
+        confirmToken: cmd.confirmToken,
+      });
+      /**
+       * 下载任务持久账本（只读列表，不参与缓存命中）。
+       * listDownloads: {status?:'pending'|'ok'|'failed'|'interrupted', limit?, offset?}
+       *   → {ok, readOnly:true, counts:{total,pending,ok,failed,interrupted}, total, tasks:[{key,status,name,artist,source,attempts,bytes,error,startedAt,updatedAt,finishedAt}]}
+       * cleanupDownloadTasks: {dryRun?:boolean(默认 true 预览), statuses?:('failed'|'interrupted'|'ok')[](默认 failed+interrupted),
+       *   keys?:string[], confirmToken?}
+       *   只移除账本记录，绝不删除 .bin/.part 音频或残片；active pending 不可清理。
+       *   必须显式 dryRun:false + 预览返回的 confirmToken 才执行；令牌与 cleanupLibraryResidue 不通用。
+       */
+      case 'listDownloads': return engine.listDownloads({
+        status: cmd.status,
+        limit: cmd.limit,
+        offset: cmd.offset,
+      });
+      case 'cleanupDownloadTasks': return engine.cleanupDownloadTasks({
+        dryRun: cmd.dryRun !== false,
+        statuses: cmd.statuses,
+        keys: cmd.keys,
+        confirmToken: cmd.confirmToken,
+      });
 
       // ------------------------------------------------ 测试中心 / 演练
       case 'testList': return { ok: true, groups: engine.selftest ? engine.selftest.listGroups() : [] };

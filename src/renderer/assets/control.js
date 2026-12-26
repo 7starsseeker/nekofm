@@ -14,19 +14,12 @@
    常驻在行内。常驻 5 个控件在 1016px 的宽列表里吃掉约 380px（歌名只剩 199px），
    在 344px 的队列栏里更是把行挤成好几层。
 
-   **为什么放在这里**：control.js 由三个互不共享作用域的 IIFE 组成
-   （主逻辑 / layoutShell / 新面板），队列行在主逻辑里画、已保存行在新面板里画，
-   所以要有一个两边都能拿到的入口。这里按本文件既有的 `window.__nekofm*`
-   约定挂到 window 上（同 `window.__nekofmMkKeepButton`）。
-   只有新外壳 `/console` 用（shell.js 会打上 `data-v2`）；旧版面 `/` 保持原样。
+   **为什么放在这里**：control.js 由多个互不共享作用域的 IIFE / 面模块组成，
+   队列行、已播放行、已收录行分属不同模块，所以要有一个大家都能拿到的入口。
+   这里按本文件既有的 `window.__nekofm*` 约定挂到 window 上。
+   旧版面已整体下线：`/console` 是唯一控制台，列表右键菜单无条件可用。
    ========================================================================== */
 (function attachCtxMenu() {
-  /* 判定「用不用新外壳」只看路径，不看 `data-v2`：
-     队列行可能在 window 'load'（shell.js 打标记）之前就画好了，
-     用 DOM 标记会产生"先按旧样式画、之后再不重画"的时序竞态（实测踩过：
-     队列 3 行都还是行内 5 个按钮）。`/console` 是 shell.js 唯一的挂载点，
-     路径从第一次渲染起就是确定的。 */
-  const isV2 = () => location.pathname === '/console';
   let el = null;
 
   function ensure() {
@@ -78,7 +71,7 @@
     box.style.top = Math.max(4, Math.min(y, innerHeight - r.height - 8)) + 'px';
   }
 
-  window.__nekofmCtxMenu = { isV2, openCtx };
+  window.__nekofmCtxMenu = { openCtx };
 })();
 
 (function () {
@@ -193,6 +186,13 @@
     d.textContent = `[${new Date().toLocaleTimeString()}] ${text}`;
     logBox.prepend(d);
     while (logBox.childElementCount > 200) logBox.lastElementChild.remove();
+    // v2 把旧 #log 折进了「说明」。info / 错误除了进日志，还要在页面里冒泡；
+    // 否则大量旧按钮（连接弹幕、保存凭据、复制地址、缓存清理…）点完像没反应。
+    // 只读启动自检的“控制台已就绪”不冒泡，免得上线先糊一条提示。
+    const isBootLine = String(text) === 'NekoFM 控制台已就绪';
+    if (!isBootLine && typeof window.__nekofmShowToast === 'function') {
+      try { window.__nekofmShowToast(level === 'info', String(text)); } catch { /* 提示失败不影响日志与业务 */ }
+    }
   }
   window.__nekofmLog = log;   // 供其它 IIFE（新版面板）写日志用
   /**
@@ -253,44 +253,44 @@
      防乱序 seq 和「内容没变不重建 DOM」的签名比较，宿主只调 live.renderQueue(s)。 */
 
   /**
-   * 「加入已保存」按钮（队列 / 已播放 / 已保存三处共用，见 addItemActions）。
+   * 「保存到已收录曲目」按钮（队列 / 已播放 / 已收录三处共用）。
    *
-   * 用户要求"点了要有实时反馈"：成功之后按钮**立刻**变成「已保存 ✓」并禁用，
-   * 而不是只在右下角日志里写一行。已经在已保存列表里的（服务端算好的 `saved`
-   * 字段）一上来就画成已保存态 —— 不用点也知道这首留过没有。
+   * 用户要求"点了要有实时反馈"：成功之后按钮**立刻**变成「已收录 ✓」并禁用，
+   * 而不是只在右下角日志里写一行。已经在已收录里的（服务端算好的 `saved`
+   * 字段）一上来就画成已收录态 —— 不用点也知道这首留过没有。
    */
   function mkKeepButton({ saved, title, onAdd }) {
     const b = document.createElement('button');
     const markSaved = () => {
-      b.textContent = '已保存 ✓';
+      b.textContent = '已收录 ✓';
       b.disabled = true;
-      b.title = '已经在「已保存播放列表」里了';
+      b.title = '已经在「已收录曲目」里了';
       b.style.borderColor = '#2c8a4b';
       b.style.color = '#7fe0a3';
     };
     const markIdle = () => {
-      b.textContent = '加入已保存';
+      b.textContent = '保存到已收录曲目';
       b.disabled = false;
-      b.title = title || '加入「已保存播放列表」，开播时作为闲时歌单';
+      b.title = title || '保存到「已收录曲目」，开播时作为闲时播放的来源';
       b.style.borderColor = '';
       b.style.color = '';
     };
     if (saved) markSaved(); else markIdle();
     b.onclick = async () => {
       b.disabled = true;
-      b.textContent = '加入中…';
+      b.textContent = '保存中…';
       let r = null;
       try { r = await onAdd(); } catch { /* 网络异常按失败处理 */ }
       const d = (r && r.result) || {};
       // 「已经在里面了」不算失败：用户的意图本来就达成了
       if (d.ok || /已经在/.test(d.msg || '')) {
         markSaved();
-        toast(true, d.ok ? `已加入已保存播放列表：${d.name}` : d.msg);
+        toast(true, d.ok ? `已保存到已收录曲目：${d.name}` : d.msg);
         window.__nekofmRefreshLists && window.__nekofmRefreshLists();
         return;
       }
       markIdle();
-      toast(false, '加入已保存失败：' + (d.msg || '未知原因'));
+      toast(false, '保存到已收录曲目失败：' + (d.msg || '未知原因'));
     };
     return b;
   }
@@ -300,6 +300,10 @@
   // ------------------------------------------------------------------ 渲染
   function renderState(s) {
     state = s;
+    // 声音处理卡片（assets/ui/audio-fx-ui.js）据此展示当前曲目的响度归一化状态；未加载时无操作。
+    if (typeof window.__nekofmOnPlayerState === 'function') {
+      try { window.__nekofmOnPlayerState(s); } catch (e) { /* 卡片异常不影响主状态渲染 */ }
+    }
     /**
      * 「关于」卡里的版本号。**只从状态里拿**（主进程 `statePayload()` 补的 `version`），
      * 不在前端写死 —— 写死就一定会和实际跑的版本对不上。
@@ -445,22 +449,13 @@
       }
     }
 
-    // 页签计数（从 state.counts 来，避免各页自己去数）
+    // 计数变化驱动的列表刷新（从 state.counts 来，避免各页自己去数）
     if (s.counts) {
-      const set = (id, n) => { const el = $(id); if (el) el.textContent = n || 0; };
-      set('cntQueue', s.counts.queue);
-      set('cntPlayed', s.counts.history);
-      set('cntSaved', s.counts.saved);
-      set('cntBlack', s.counts.blacklist);
       /**
-       * **计数变了就刷列表**（2026-09-26 修）。
+       * **计数变了就刷列表**。
        *
-       * 原来的毛病：计数走 SSE 实时更新，但「已播放」「已保存」两个列表是
-       * `setInterval(refreshHistory, 5000)` 每 5 秒才刷一次 —— 于是最多有 5 秒
-       * 的窗口里**计数和列表内容对不上**（"总数对了，但列表里还是上一首"，
-       * 实测被反馈）。现在改成变化驱动：计数一变立刻拉列表，两者永远一致。
-       *
-       * 顺带把两个 5 秒轮询删掉了（少 2 个周期性 HTTP 请求，对连接池友好）。
+       * 「已播放」归 face-library.js，「已收录」归 face-collection.js（都监听各自
+       * 的 window.__nekofmSync* 钩子）。计数一变立刻拉列表，两者永远一致。
        */
       if (s.counts.history !== renderState._lastHist) {
         renderState._lastHist = s.counts.history;
@@ -471,6 +466,7 @@
         if (window.__nekofmSyncSaved) window.__nekofmSyncSaved();
       }
       if (window.__nekofmPaintLive && !window.__nekofmPaintLive._busy) {
+        window.__nekofmLastStreaming = !!s.streaming;
         window.__nekofmPaintLive(s.streaming, s.counts.saved);
       }
     }
@@ -511,12 +507,14 @@
     if (s.favoritesCount != null && state && state.track) {
       // 收藏按钮状态由 setConfig 广播的 favorites 决定，这里只在本地已知时更新
     }
-    // 闲时表单只在配置**真的变了**时重填 —— 否则 10Hz 的状态广播会不停
-    // 覆盖用户正在选的歌单/勾选项。
+    // 闲时设置（直播闲时播放）整块归 face-playlists.js：这里只在配置**真的变了**时
+    // 通知它重新取数，避免 10Hz 状态广播覆盖用户正在编辑但未保存的草稿。
     const idleSig = JSON.stringify(s.idle || {}) + '|' + JSON.stringify((s.playlists || []).map((p) => p.id));
     if (idleSig !== renderState._idleSig) {
       renderState._idleSig = idleSig;
-      fillIdleForm(s.idle, s.playlists);
+      if (typeof window.__nekofmOnIdleState === 'function') {
+        try { window.__nekofmOnIdleState(s.idle); } catch (e) { console.error('[control] 通知闲时设置失败', e); }
+      }
     }
     // 缓存只刷摘要 + 批量缓存进度；详细列表按需拉（见 refreshCacheList）
     if (s.cache) {
@@ -708,21 +706,25 @@
   // ---- 歌单导入
   /**
    * @param {'saved'|'queue'} mode
-   *   saved（默认）→ 汇入「已保存播放列表」，不打断正在播/正在排的点歌
+   *   saved（默认）→ 汇入「已收录曲目」，不打断正在播/正在排的点歌
    *   queue        → 整单排进当前播放列表
    */
   async function doImportPlaylist(mode = 'saved') {
     const input = $('plInput').value.trim();
-    if (!input) return;
+    if (!input) {
+      toast(false, '请先输入网易云歌单 ID、链接或分享短链');
+      try { $('plInput').focus(); } catch { /* 忽略 */ }
+      return;
+    }
     const limit = Number($('plLimit').value) || 0;
     const toQueue = mode === 'queue';
-    log('info', toQueue ? '导入并整单排进当前队列中…' : '导入到「已保存播放列表」中…');
+    toast(true, toQueue ? '正在导入并整单排进当前队列…' : '正在导入到「已收录曲目」…');
     const r = await api({
       action: 'playlistImport', input, limit,
       toSaved: !toQueue, autoQueue: toQueue, filterBlacklist: true,
     });
     const res = r.result || {};
-    if (!res.ok) { log('error', '导入失败：' + (res.msg || r.error || '未知')); return; }
+    if (!res.ok) { toast(false, '导入失败：' + (res.msg || r.error || '未知')); return; }
     const p = res.playlist || {};
     let msg = `《${p.name}》已取到 ${p.fetched} 首（歌单共 ${p.trackCount} 首）`;
     // 网易云只给了一部分（多半是没登录）——必须说清，否则用户只会看到"怎么才几首"
@@ -731,9 +733,9 @@
       msg += `；黑名单拦下 ${res.blockedCount} 首` + (res.blockedPreview && res.blockedPreview.length
         ? '：' + res.blockedPreview.map((b) => b.name).join(' / ') : '');
     }
-    if (!toQueue) msg += `；已加入已保存播放列表 ${res.savedAdded} 首${res.savedDup ? `（跳过重复 ${res.savedDup} 首）` : ''}`;
+    if (!toQueue) msg += `；已收录 ${res.savedAdded} 首${res.savedDup ? `（跳过重复 ${res.savedDup} 首）` : ''}`;
     else msg += `；已排进当前队列 ${res.queued} 首`;
-    log(res.truncated ? 'warn' : 'info', msg);
+    toast(!res.truncated, msg);
     if (!toQueue) refreshSavedList();
   }
   on('btnPlImport', 'click', () => doImportPlaylist('saved'));
@@ -745,7 +747,7 @@
    *
    * 2026-09-26 改：原来只有一个「入队」按钮，而且**硬编码 limit 50** ——
    * 100+ 首的歌单点一下就只进 50 首（再叠上服务端只给 10 首的老问题，体感就是"丢了"）。
-   * 现在两个按钮都取全量（limit 0），默认入口是「加入已保存」。
+   * 现在两个按钮都取全量（limit 0），默认入口是「保存到已收录曲目」。
    */
   on('btnMyPl', 'click', async () => {
     const box = $('plList');
@@ -757,22 +759,22 @@
         ? html`<div class="tip">${placeholder}</div>`
         : rows.map((p) => html`<div>
             <span>${p.name}</span> <span class="tip">${p.trackCount} 首</span>
-            <button title=${`把《${p.name}》整张加入「已保存播放列表」（取全量，不打断点歌）`}
+            <button title=${`把《${p.name}》整张保存到「已收录曲目」（取全量，不打断点歌）`}
               @click=${async () => {
                 const rr = await api({ action: 'playlistImport', input: String(p.id), limit: 0, toSaved: true });
                 const d2 = rr.result || {};
                 if (d2.ok) {
-                  log('info', `《${(d2.playlist || {}).name || p.name}》已加入已保存播放列表 ${d2.savedAdded} 首`
+                  toast(!d2.truncated, `《${(d2.playlist || {}).name || p.name}》已保存到已收录曲目 ${d2.savedAdded} 首`
                     + (d2.savedDup ? `（跳过重复 ${d2.savedDup} 首）` : '') + (d2.truncated ? '　⚠️ 网易云没给全' : ''));
                   refreshSavedList();
-                } else log('error', d2.msg || '加入失败');
-              }}>加入已保存</button>
+                } else toast(false, `《${p.name}》保存失败：${d2.msg || rr.error || '未知原因'}`);
+              }}>保存到已收录曲目</button>
             <button title=${`把《${p.name}》整张排进当前播放列表（取全量）`}
               @click=${async () => {
                 const rr = await api({ action: 'playlistImport', input: String(p.id), limit: 0, autoQueue: true, toSaved: false });
                 const d2 = rr.result || {};
-                if (d2.ok) log('info', `《${(d2.playlist || {}).name || p.name}》已排进当前队列 ${d2.queued} 首${d2.truncated ? '　⚠️ 网易云没给全' : ''}`);
-                else log('error', d2.msg || '入队失败');
+                if (d2.ok) toast(!d2.truncated, `《${(d2.playlist || {}).name || p.name}》已排进当前队列 ${d2.queued} 首${d2.truncated ? '　⚠️ 网易云没给全' : ''}`);
+                else toast(false, `《${p.name}》入队失败：${d2.msg || rr.error || '未知原因'}`);
               }}>排进队列</button>
           </div>`)}`, box);
     };
@@ -1125,45 +1127,14 @@
 
   // ---- 传输控件 / 播放模式：整块（模式高亮、上一首/暂停/下一首、收藏、进度条拖动）搬进 face-live.js
 
-  // ------------------------------------------------------------------ 闲时歌单
-  /**
-   * 闲时歌单**不再按来源分支**（没有音源/歌单下拉了）。
-   * 它的内容就是「已保存播放列表」：不管歌来自网易云歌单、本地曲库还是收藏，
-   * 都先"加入已保存"，再由这一个列表统一充当闲时歌单。
-   */
-  function fillIdleForm(idle, playlists) {  // playlists 参数保留：调用方签名不变
-    if (!idle) return;
-    $('idleEnabled').checked = !!idle.enabled;
-    $('idleShuffle').checked = state && state.player ? state.player.mode === 'shuffle' : idle.shuffle !== false;
-    $('idleAvoid').value = idle.avoidRecent == null ? 10 : idle.avoidRecent;
-    const n = (state && state.counts && state.counts.saved) || 0;
-    $('idleStat').textContent = idle.enabled
-      ? `开启中 · 内容 = 已保存播放列表（${n} 首）`
-      : '已关闭';
-  }
-
-  on('btnSaveIdle', 'click', async () => {
-    const patch = {
-      enabled: $('idleEnabled').checked,
-      // 闲时歌单的唯一来源
-      source: 'saved',
-      shuffle: $('idleShuffle').checked,
-      avoidRecent: Number($('idleAvoid').value) || 0,
-    };
-    if (patch.enabled && !(state && state.counts && state.counts.saved)) {
-      log('error', '「已保存播放列表」还是空的 —— 先往里面加歌（列表项上的「加入已保存」，或下面的来源按钮）');
-      return;
-    }
-    const r = await api({ action: 'setIdle', patch });
-    if (r.ok) { fillIdleForm(r.result.idle); log('info', '闲时歌单已保存'); }
-  });
-  ['idleEnabled', 'idleShuffle'].forEach((id) => {
-    const e = $(id);
-    if (e) e.addEventListener('change', () => { /* 改动由「保存」按钮提交 */ });
-  });
+  // ------------------------------------------------------------------ 直播闲时播放
+  // 设置 UI 与保存逻辑已整体搬到「歌单」面的「直播闲时播放」视图（assets/ui/face-playlists.js）：
+  // 读取 getIdle / listPlaylists，保存 setIdle { enabled, scope, playlistIds, shuffle, avoidRecent }。
+  // 这里不再保留旧 #idleEnabled / #btnSaveIdle 接线，避免双份表单与重复 id。
+  // control.js 只负责在状态里 idle / playlists 变化时调 window.__nekofmOnIdleState()。
 
   /**
-   * 刷新「已保存播放列表」。
+   * 刷新「已收录曲目」。
    *
    * **必须走 window 钩子**：control.js 按功能拆成了几个 IIFE，`refreshSaved`
    * 定义在后面那个 IIFE 里 —— 这里直接写 `refreshSaved()` 是 ReferenceError
@@ -1176,26 +1147,28 @@
   };
 
   /**
-   * 从各来源整批加入「已保存播放列表」——一视同仁。
+   * 从各来源整批保存到「已收录曲目」——一视同仁。
    *
-   * 「已导入歌单」这个来源按钮 2026-09-26 去掉了：歌单导入现在**默认就直接落进已保存列表**，
+   * 「已导入歌单」这个来源按钮去掉了：歌单导入现在**默认就直接落进已收录曲目**，
    * 再留一个"从已导入歌单加入"的按钮纯属多余（用户反馈"那几个来源按钮好像没意义了"）。
    * 收藏 / 本地曲库这两个来源与歌单无关，仍然保留。
    */
   const pullFrom = async (source, label) => {
     const r = await api({ action: 'savedPullFrom', source });
     const d = r.result || {};
-    if (d.ok) { log('info', `已从「${label}」加入 ${d.added} 首${d.dup ? `（跳过重复 ${d.dup} 首）` : ''}，已保存共 ${d.count} 首`); refreshSavedList(); }
-    else log('error', d.msg || `从「${label}」加入失败`);
+    if (d.ok) { toast(true, `已从「${label}」收录 ${d.added} 首${d.dup ? `（跳过重复 ${d.dup} 首）` : ''}，已收录共 ${d.count} 首`); refreshSavedList(); }
+    else toast(false, `从「${label}」收录失败：${d.msg || r.error || '未知原因'}`);
   };
   on('btnSavedFromFav', 'click', () => pullFrom('favorites', '我的收藏'));
   on('btnSavedFromLocal', 'click', () => pullFrom('local', '本地曲库'));
 
   // ------------------------------------------------------------------ 媒体缓存
+  // 缓存开关的请求在途时，不被广播里的旧快照回写复选框；成功与否以 cacheToggle 返回为准。
+  let cacheToggleBusy = false;
   /** 摘要（随状态广播刷新，很轻） */
   function fillCacheSummary(c) {
     if (!c) return;
-    $('cacheEnabled').checked = c.enabled !== false;
+    if (!cacheToggleBusy) $('cacheEnabled').checked = c.enabled !== false;
     // 音频与歌词是同一个缓存子系统，统计一起显示
     const ly = c.lyricCount || 0;
     const parts = [];
@@ -1282,8 +1255,14 @@
   async function dropCacheKey(key) {
     const rr = await api({ action: 'cacheDropKeys', keys: [key] });
     const d = (rr && rr.result) || {};
-    const ok = !!(d.audio || d.lyrics);
-    log(ok ? 'ok' : 'error', ok ? `已删除（音频 ${d.audio} · 歌词 ${d.lyrics}）` : '删除失败');
+    if (!rr || !rr.ok || d.ok === false) {
+      toast(false, '删除缓存失败：' + (d.msg || (rr && rr.error) || '未知原因'));
+    } else if (d.audio || d.lyrics) {
+      const failed = (d.failed || []).length;
+      toast(!failed, `已删除该曲缓存（音频 ${d.audio || 0} 条 · 歌词 ${d.lyrics || 0} 条）${failed ? `；${failed} 项未能删除：${(d.failed || []).join('；')}` : ''}`);
+    } else {
+      toast(true, '该曲已没有可删除的缓存');
+    }
     refreshCacheList(lastCacheView ? lastCacheView.showAll : false);
   }
 
@@ -1426,45 +1405,91 @@
   window.__nekofmPaintCacheBusy = paintCacheBusy;
 
   on('cacheEnabled', 'change', async () => {
-    await api({ action: 'cacheToggle', enabled: $('cacheEnabled').checked });
+    const box = $('cacheEnabled');
+    if (cacheToggleBusy) return;
+    const want = box.checked;
+    cacheToggleBusy = true;
+    box.disabled = true;
+    try {
+      const r = await api({ action: 'cacheToggle', enabled: want });
+      const d = (r && r.result) || {};
+      if (r && r.ok && d.ok !== false) {
+        const actual = d.enabled !== false;
+        box.checked = actual;
+        toast(true, actual ? '已开启在线缓存' : '已关闭在线缓存');
+      } else {
+        box.checked = !want;
+        toast(false, '切换在线缓存失败：' + ((r && (d.msg || r.error)) || '未知原因'));
+      }
+    } catch (e) {
+      box.checked = !want;
+      toast(false, '切换在线缓存失败：' + ((e && e.message) || e || '未知原因'));
+    } finally {
+      cacheToggleBusy = false;
+      box.disabled = false;
+    }
     refreshCacheList();
   });
   on('btnCacheClear', 'click', async () => {
     if (!await confirmDialog('清空全部缓存？\n\n音频 + 歌词都会删掉。\n下次播放这些歌会重新从网络取（不受限流保护影响，但会慢一点）。')) return;
     const r = await api({ action: 'cacheClear' });
-    if (r.ok) {
-      log('info', `已清空缓存（音频 ${r.result.removed} 条${r.result.lyricsRemoved ? ` · 歌词 ${r.result.lyricsRemoved} 条` : ''}）`);
-      refreshCacheList();
+    const d = (r && r.result) || {};
+    if (r && r.ok && d.ok !== false) {
+      toast(true, (d.removed || d.lyricsRemoved)
+        ? `已清空缓存（音频 ${d.removed || 0} 条${d.lyricsRemoved ? ` · 歌词 ${d.lyricsRemoved} 条` : ''}）`
+        : '缓存已经是空的，没有需要清理的内容');
+    } else {
+      const busy = (d.failed || []).length + (d.lyricsFailed || []).length;
+      toast(false, `清空缓存未完成：已删音频 ${d.removed || 0} 条${busy ? `，${busy} 条文件被占用或无法删除` : ''}${d.msg || r.error ? `（${d.msg || r.error}）` : ''}`);
     }
+    refreshCacheList();
   });
   // 只清歌词、保留音频：适合"歌词配错了想重新匹配"
   on('btnCacheClearLyrics', 'click', async () => {
     if (!await confirmDialog('只清歌词缓存？\n\n音频保留不动 —— 适合「歌词配错了想重新匹配」的场景。\n清完后播放时会重新联网匹配歌词。')) return;
     const r = await api({ action: 'cacheClearLyrics' });
-    if (r && r.ok) { log('info', `已清掉 ${r.result.removed} 首的歌词缓存（音频保留）`); refreshCacheList(); }
+    const d = (r && r.result) || {};
+    if (r && r.ok && d.ok !== false) {
+      toast(true, d.removed ? `已清掉 ${d.removed} 条歌词缓存（音频保留）` : '本来就没有歌词缓存，无需清理');
+    } else {
+      toast(false, '清理歌词缓存失败：' + (d.msg || (r && r.error) || '未知原因'));
+    }
+    refreshCacheList();
   });
   /**
-   * 清理孤儿缓存：只看"在不在已保存列表/收藏里"，与播放历史无关。
+   * 清理孤儿缓存：只看"在不在已收录曲目/收藏里"，与播放历史无关。
    *
    * 先 dryRun 拿数量给用户看清楚再确认 —— 批量删除不该让人凭感觉点。
    */
   on('btnCacheDropOrphans', 'click', async () => {
-    const scan = ((await api({ action: 'cacheDropOrphans', dryRun: true })).result) || {};
+    const scanRes = await api({ action: 'cacheDropOrphans', dryRun: true });
+    const scan = (scanRes && scanRes.result) || {};
+    if (!scanRes || !scanRes.ok || scan.ok === false) {
+      toast(false, '无法检查缓存：' + (scan.msg || (scanRes && scanRes.error) || '未知原因'));
+      return;
+    }
     if (!scan.count) {
-      log('info', '没有可清理的：现有缓存里的曲目都还在「已保存播放列表」或「收藏」里');
+      toast(true, '没有可清理的缓存：现有缓存都还属于已收录曲目、收藏、歌单或正在播放的歌曲');
+      refreshCacheList();
       return;
     }
     const preview = (scan.preview || []).slice(0, 6).join('\n  ');
-    if (!await confirmDialog(`将清理 ${scan.count} 首不在「已保存播放列表」和「收藏」里的缓存（约 ${scan.mb} MB）。\n\n`
-      + `保留：已保存播放列表 + 收藏 + 正在播放的那首。\n`
+    if (!await confirmDialog(`将清理 ${scan.count} 条不在「已收录曲目」、收藏或歌单里的缓存（约 ${scan.mb} MB）。\n\n`
+      + `保留：已收录曲目 + 收藏 + 歌单 + 正在播放的那首。\n`
       + `下次播放到这些歌时会重新从网络缓存。\n\n`
       + `其中（最多列出 6 条键名）：\n  ${preview}`)) return;
-    const r = ((await api({ action: 'cacheDropOrphans' })).result) || {};
-    log(r.audio || r.lyrics ? 'info' : 'warn',
-      (r.audio || r.lyrics)
-        ? `已清理 ${r.audio} 条音频 + ${r.lyrics} 条歌词缓存（约 ${r.mb} MB）`
-          + (r.skipped ? `；${r.skipped} 条文件被占用已跳过` : '')
-        : '没有可清理的条目');
+    const res = await api({ action: 'cacheDropOrphans' });
+    const r = (res && res.result) || {};
+    if (!res || !res.ok || r.ok === false) {
+      toast(false, '清理缓存失败：' + (r.msg || (res && res.error) || '未知原因'));
+    } else if (r.audio || r.lyrics) {
+      toast(!r.skipped, `已清理 ${r.audio || 0} 条音频 + ${r.lyrics || 0} 条歌词缓存（约 ${r.mb || 0} MB）`
+        + (r.skipped ? `；${r.skipped} 条文件被占用已跳过（停掉播放再清）` : ''));
+    } else if (r.skipped) {
+      toast(false, `没有清理成功：${r.skipped} 条缓存文件正被占用，请停掉播放后再试`);
+    } else {
+      toast(true, '没有可清理的缓存，列表已刷新');
+    }
     refreshCacheList();
   });
   /** 批量缓存（后台串行跑，进度看顶栏通知 + 本行的"正在批量缓存 N/M"） */
@@ -1472,10 +1497,10 @@
     if (!await confirmDialog(`批量缓存「${label}」里的在线曲目？\n\n· 后台串行下载，不影响当前播放\n· 已缓存过的会自动跳过\n· 本地曲目不需要缓存`)) return;
     const r = await api({ action: 'cachePrefetch', source });
     const d = (r && r.result) || {};
-    if (d.ok) log('info', `已开始批量缓存「${label}」（共 ${d.total} 首）`);
-    else log('error', d.msg || '批量缓存启动失败');
+    if (d.ok) toast(true, `已开始批量缓存「${label}」（共 ${d.total} 首，后台进行，可在本行查看进度）`);
+    else toast(false, d.msg || (r && r.error) || '批量缓存启动失败');
   };
-  on('btnCachePrefetchSaved', 'click', () => prefetch('saved', '已保存播放列表'));
+  on('btnCachePrefetchSaved', 'click', () => prefetch('saved', '已收录曲目'));
   on('btnCachePrefetchHist', 'click', () => prefetch('history', '已播放'));
 
   // ------------------------------------------------ 测试中心 / 演练·注入（已搬到模块）
@@ -1506,6 +1531,35 @@
      let 会在"lit 已就绪、回调立刻同步跑"的情况下撞 TDZ（2026-10-25 踩过同一类坑）。 */
   var lastLocalRes;
 
+  /* ---------------- 本地曲库：标签 / 技术信息 / 缺失提示的展示辅助 ----------------
+     数据来自后端 localList（src/main/sources/local.js parseProbeResult + engine.listLocal）：
+       albumArtist genre year track disc composer comment bitrate sampleRate channels codec
+       hasEmbeddedCover metaSource{title,artist,album} missingFields[]
+     这里只做「如实展示」：字段为空就写缺失，不猜、不补默认值。 */
+  const LOC_FIELD_LABELS = {
+    title: '标题', artist: '歌手', album: '专辑', albumArtist: '专辑艺人', genre: '流派',
+    year: '年份', track: '曲目号', disc: '碟号', composer: '作曲', comment: '备注',
+  };
+  function locFieldLabel(k) { return LOC_FIELD_LABELS[k] || k; }
+  function locOriginLabel(v) {
+    return v === 'tags' ? '标签' : v === 'filename' ? '文件名回退' : v === 'fallback' ? '回退值' : v === 'missing' ? '缺失' : '';
+  }
+  function locOriginClass(v) {
+    return v === 'tags' ? 'ok' : v === 'missing' ? 'miss' : 'fall';
+  }
+  function locSafeCover(t) {
+    const c = t && t.cover;
+    return (typeof c === 'string' && /^(https?:\/\/|\/)/i.test(c)) ? c : '';
+  }
+  function locTechText(t) {
+    const bits = [];
+    if (t.codec) bits.push(String(t.codec).toUpperCase());
+    if (t.bitrate) bits.push(Math.round(Number(t.bitrate) / 1000) + ' kbps');
+    if (t.sampleRate) bits.push((Number(t.sampleRate) / 1000).toFixed(1).replace(/\.0$/, '') + ' kHz');
+    if (t.channels) bits.push(t.channels + ' 声道');
+    return bits.join(' · ');
+  }
+
   function renderLocalList(res) {
     lastLocalRes = res;
     const ul = $('localList');
@@ -1520,18 +1574,53 @@
     const rows = tracks.slice(0, 200);
     render(html`${!rows.length
       ? html`<li><span class="tip">曲库为空。点「打开音乐文件夹…」加入目录，或「打开音乐文件…」直接放一首。</span></li>`
-      : rows.map((t) => html`<li>
-          <span class="nm" title=${t.file}>${t.name}</span>
-          <span class="by">${t.artistText || ''}</span>
-          ${t.adhoc ? html`<span class="by">临时</span>` : nothing}
-          <span class="by">${fmtDur(t.duration)}</span>
+      : rows.map((t) => {
+          const coverSrc = locSafeCover(t);
+          const ms = (t.metaSource && typeof t.metaSource === 'object') ? t.metaSource : {};
+          const miss = Array.isArray(t.missingFields) ? t.missingFields : [];
+          const tech = locTechText(t);
+          const titleTxt = t.title || t.name || '';
+          const commentShort = t.comment ? (String(t.comment).length > 30 ? String(t.comment).slice(0, 30) + '…' : String(t.comment)) : '';
+          const origins = ['title', 'artist', 'album'].filter((k) => ms[k]);
+          return html`<li class="loc-row">
+          <span class="loc-thumb" aria-hidden="true">${coverSrc ? html`<img src=${coverSrc} alt="" loading="lazy" decoding="async" @error=${(e) => { e.target.style.display = 'none'; }} />` : nothing}<i>♪</i></span>
+          <span class="loc-main">
+            <span class="loc-titlerow">
+              <span class="nm" title=${t.file}>${titleTxt}</span>
+              ${t.adhoc ? html`<span class="loc-badge">临时</span>` : nothing}
+              ${t.hasEmbeddedCover ? html`<span class="loc-badge ok" title="ffprobe 在音频流里检出 attached_pic 内嵌封面${coverSrc ? '，右侧缩略图即后端提供的封面地址' : ''}">内嵌封面</span>` : nothing}
+            </span>
+            <span class="loc-meta loc-tags">
+              <span class="by loc-artist" title=${ms.artist === 'fallback' ? '音频标签里没有歌手，显示回退文字' : '歌手标签'}>${t.artistText || '未知艺术家'}</span>
+              ${t.album ? html`<span class="loc-alb" title=${'专辑：' + t.album}>《${t.album}》</span>` : html`<span class="loc-miss">专辑缺失</span>`}
+              ${t.albumArtist && t.albumArtist !== t.artistText ? html`<span class="loc-dim">专辑艺人：${t.albumArtist}</span>` : nothing}
+              ${t.year ? html`<span class="loc-dim">${t.year}</span>` : nothing}
+              ${t.genre ? html`<span class="loc-chip">${t.genre}</span>` : nothing}
+              ${t.track ? html`<span class="loc-dim">曲目 ${t.track}</span>` : nothing}
+              ${t.disc ? html`<span class="loc-dim">碟 ${t.disc}</span>` : nothing}
+              ${t.composer ? html`<span class="loc-dim">作曲：${t.composer}</span>` : nothing}
+              ${commentShort ? html`<span class="loc-dim" title=${t.comment}>备注：${commentShort}</span>` : nothing}
+            </span>
+            <span class="loc-meta loc-tech">
+              ${tech ? html`<span class="loc-dim">${tech}</span>` : html`<span class="loc-miss">未读到编码 / 码率</span>`}
+              ${origins.map((k) => html`<span class=${'loc-origin loc-origin-' + locOriginClass(ms[k])} title=${'「' + locFieldLabel(k) + '」来源：' + locOriginLabel(ms[k])}>${locFieldLabel(k)}：${locOriginLabel(ms[k])}</span>`)}
+              ${miss.length ? html`<span class="loc-miss" title=${'音频文件里没有这些标签：' + miss.map(locFieldLabel).join('、')}>未标注：${miss.map(locFieldLabel).join('、')}</span>` : nothing}
+              ${!t.hasEmbeddedCover ? html`<span class="loc-dim">无内嵌封面</span>` : nothing}
+            </span>
+          </span>
+          <span class="by loc-dur">${fmtDur(t.duration)}</span>
+          <span class="loc-acts">
           <button @click=${async () => {
             const r = await api({ action: 'localQueue', file: t.file, urgent: true });
-            if (r.ok) log('info', `已排入并播放：${t.name}`);
+            const d = (r && r.result) || {};
+            if (r && r.ok && d.ok !== false) toast(true, `已排入并播放：${t.name}`);
+            else toast(false, `播放《${t.name}》失败：${d.msg || (r && r.error) || '未知原因'}`);
           }}>播放</button>
           <button @click=${async () => {
             const r = await api({ action: 'localQueue', file: t.file });
-            if (r.ok) log('info', `已入队：${t.name}`);
+            const d = (r && r.result) || {};
+            if (r && r.ok && d.ok !== false) toast(true, `已入队：${t.name}`);
+            else toast(false, `《${t.name}》入队失败：${d.msg || (r && r.error) || '未知原因'}`);
           }}>入队</button>
           <button title="选一个 .lrc 文件，手动配给这一首（本地曲写到音频旁的旁车歌词）"
                   @click=${() => {
@@ -1544,7 +1633,9 @@
                       });
                     }
                   }}>配词</button>
-        </li>`)}`, ul);
+          </span>
+        </li>`;
+        })}`, ul);
   }
 
   async function loadLocal(keyword = '') {
@@ -1557,8 +1648,8 @@
     const r = await api({ action: 'localOpenFiles' });
     const res = r.result || {};
     if (res.canceled) return;
-    if (!res.ok) { log('error', '打开失败：' + (res.msg || '')); return; }
-    log('info', `已打开 ${res.added.length} 个文件，入队 ${res.queued} 首`);
+    if (!r.ok || !res.ok) { toast(false, '打开音乐文件失败：' + (res.msg || r.error || '未知原因')); return; }
+    toast(true, `已打开 ${res.added.length} 个文件，入队 ${res.queued} 首`);
     loadLocal($('localSearch').value.trim());
   };
 
@@ -1566,8 +1657,8 @@
     const r = await api({ action: 'localOpenFolder' });
     const res = r.result || {};
     if (res.canceled) return;
-    if (!res.ok) { log('error', '加入曲库失败：' + ((res.results && res.results[0] && res.results[0].msg) || res.msg || '')); return; }
-    log('info', `已加入曲库，共 ${res.total} 首`);
+    if (!r.ok || !res.ok) { toast(false, '加入曲库失败：' + ((res.results && res.results[0] && res.results[0].msg) || res.msg || r.error || '未知原因')); return; }
+    toast(true, `已加入曲库，共 ${res.total} 首`);
     const cfg = await api({ action: 'getConfig' });
     if (cfg.result && cfg.result.config) $('localDirs').value = (cfg.result.config.local.dirs || []).join(';');
     loadLocal();
@@ -1584,15 +1675,28 @@
   // ------------------------------------------------------------------ 本地曲库（目录配置）
   on('btnSaveDirs', 'click', async () => {
     const dirs = $('localDirs').value.split(';').map((s) => s.trim()).filter(Boolean);
-    await api({ action: 'setConfig', patch: { local: { dirs, enabled: true } } });
-    log('info', '目录已保存，开始扫描…');
+    const saved = await api({ action: 'setConfig', patch: { local: { dirs, enabled: true } } });
+    if (!saved || !saved.ok) { toast(false, '保存曲库目录失败：' + ((saved && saved.error) || '未知原因')); return; }
+    toast(true, '曲库目录已保存，正在重新扫描…');
     const r = await api({ action: 'localRescan' });
-    $('localStat').textContent = `已索引 ${(r.result && r.result.count) || 0} 首`;
+    const d = (r && r.result) || {};
+    if (!r || !r.ok || d.ok === false) {
+      toast(false, '目录已保存，但扫描失败：' + (d.msg || (r && r.error) || '未知原因'));
+    } else {
+      $('localStat').textContent = `已索引 ${d.count || 0} 首`;
+      toast(true, `扫描完成：曲库中已索引 ${d.count || 0} 首`);
+    }
     loadLocal();
   });
   on('btnRescan', 'click', async () => {
     const r = await api({ action: 'localRescan' });
-    $('localStat').textContent = `已索引 ${(r.result && r.result.count) || 0} 首`;
+    const d = (r && r.result) || {};
+    if (!r || !r.ok || d.ok === false) {
+      toast(false, '扫描本地曲库失败：' + (d.msg || (r && r.error) || '未知原因'));
+    } else {
+      $('localStat').textContent = `已索引 ${d.count || 0} 首`;
+      toast(true, `扫描完成：曲库中已索引 ${d.count || 0} 首`);
+    }
     loadLocal();
   });
 
@@ -1609,6 +1713,19 @@
     strip.trans = $('lsTrans');
     strip.next = $('lsNext');
     if (!strip.el) return;
+
+    // 右侧按钮列与左侧占位列等宽，中间歌词才数学居中。按钮文案会变宽
+    // （「歌词配错 ✕」↔「恢复自动匹配」），所以实测而不是写死宽度。
+    const tools = strip.el.querySelector('.ls-tools');
+    if (tools) {
+      strip.syncTools = () => {
+        if (strip.el.hidden) return;
+        const w = Math.ceil(tools.getBoundingClientRect().width);
+        if (w > 0) strip.el.style.setProperty('--ls-tools-w', w + 'px');
+      };
+      if (typeof ResizeObserver !== 'undefined') new ResizeObserver(strip.syncTools).observe(tools);
+      else window.addEventListener('resize', strip.syncTools);
+    }
 
     if (config && config.overlay) applyStripStyle(config.overlay);
 
@@ -1655,6 +1772,7 @@
     try { localStorage.setItem('nekofm.lyricStrip', strip.on ? '1' : '0'); } catch { /* 忽略 */ }
     updateStripHeight();
     if (strip.el) strip.el.hidden = !strip.on;
+    if (strip.on && strip.syncTools) strip.syncTools();
     if (!strip.on) closeStripPanel();   // 收起歌词条时别把设置浮层孤零零留在页面上
     const b = $('btnLyricStrip');
     if (b) { b.style.borderColor = strip.on ? '#1d7b93' : ''; b.style.background = strip.on ? '#14586b' : ''; }
@@ -2032,107 +2150,8 @@
   boot();
 })();
 
-/* ==========================================================================
-   界面分页 + 底部固定播放器
-   --------------------------------------------------------------------------
-   做法说明（为什么不是重写 HTML）：现有卡片里已经有大量 id 与事件绑定，
-   重写等于把所有绑定再抄一遍，很容易漏。这里改成**按卡片标题把整块搬进对应页签**，
-   并把"正在播放"卡片里的封面/歌名/进度/传输控件**迁移到固定底栏**（id 不变，
-   所以原有监听全部继续有效）。
-   ========================================================================== */
-(function layoutShell() {
-  // 卡片标题 → 页签。新增卡片只要在这里补一条即可。
-  const TAB_OF_CARD = {
-    '直播状态': 'queue',
-    '点歌 / 检索': 'queue',
-    '本地音乐': 'queue',
-    '当前播放列表': 'queue',
-    '队列': 'queue',              // 兼容旧标题
-    '点歌设置': 'queue',
-
-    '已播放': 'played',
-
-    '已保存播放列表': 'saved',
-    '已保存': 'saved',
-    '闲时歌单': 'saved',
-    '歌单导入（网易云）': 'saved',
-    '歌单导入': 'saved',
-
-    '黑名单': 'blacklist',
-    '已拉黑列表': 'blacklist',
-
-    '叠加层预览': 'more',
-  };
-  const TABS = ['queue', 'played', 'saved', 'blacklist', 'more'];
-
-  function cardTitle(card) {
-    const h = card.querySelector('h2');
-    if (!h) return '';
-    /**
-     * 只取 h2 的**第一个文本节点**，不要 textContent。
-     * 为什么：h2 里常挂一个由 JS 填字的计数 span（`已播放 <span id="histCount">`），
-     * 而它什么时候被填上取决于异步取数的快慢 —— 用 textContent 的话，
-     * 同一张卡在"填字前"和"填字后"算出两个不同标题，落到两个不同页签
-     * （实测：段1 加了一个 <link> 就改变了时序，「已保存播放列表 共 190 首」
-     * 从 saved 整块漏进 more，让「已保存」页签从 3 张卡变成 2 张）。
-     * 取第一个文本节点 = 拿 HTML 里写死的那个标题，与取数时机无关。
-     */
-    const first = Array.prototype.find.call(h.childNodes, (n) => n.nodeType === 3);
-    const text = first ? first.textContent : h.textContent;
-    return (text || '').replace(/\s*[\d,]+.*$/, '').trim();
-  }
-
-  function build() {
-    const main = document.querySelector('main');
-    const aside = document.querySelector('aside');
-    const nav = document.getElementById('tabs');
-    if (!main || !nav) return;
-
-    // 1) 建立五个页签容器
-    const panels = {};
-    for (const t of TABS) {
-      const sec = document.createElement('section');
-      sec.dataset.panel = t;
-      if (t === 'queue') sec.classList.add('active');
-      panels[t] = sec;
-      main.appendChild(sec);
-    }
-
-    // 2) 把现有卡片按标题搬进对应页签；aside 里的也一并搬（统一成单列分页）
-    const cards = [...document.querySelectorAll('main > .card, aside > .card')];
-    for (const card of cards) {
-      const title = cardTitle(card);
-      const tab = TAB_OF_CARD[title] || 'more';
-      panels[tab].appendChild(card);
-    }
-    // aside 空了就移除，免得占位
-    if (aside && !aside.querySelector('.card')) aside.remove();
-
-    // 3) 底栏控件**已经直接写在 HTML 里**（同一批 id），不再需要迁移。
-    //    之前靠 JS 从「正在播放」卡片搬过来，那张卡片与底栏在同一屏里重复，
-    //    所以改成"控件本来就属于底栏"、卡片删除。原来的迁移代码已移除。
-
-    // 4) 页签切换
-    nav.addEventListener('click', (e) => {
-      const btn = e.target.closest('.tab');
-      if (!btn) return;
-      for (const b of nav.querySelectorAll('.tab')) b.classList.toggle('active', b === btn);
-      for (const t of TABS) panels[t].classList.toggle('active', t === btn.dataset.tab);
-      try { localStorage.setItem('nekofm.tab', btn.dataset.tab); } catch { /* 忽略 */ }
-    });
-    // 记住上次所在页签
-    try {
-      const last = localStorage.getItem('nekofm.tab');
-      if (last && TABS.includes(last)) {
-        const b = nav.querySelector(`.tab[data-tab="${last}"]`);
-        if (b) b.click();
-      }
-    } catch { /* 忽略 */ }
-  }
-
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', build);
-  else build();
-})();
+/* 旧版分页 layoutShell 已整体移除：页面唯一的版面由 assets/ui/shell.js 构建，
+   所有逻辑不再有 v1/v2 分支。 */
 
 /* ==========================================================================
    直播状态 / 列表页 / 点歌设置 / 缓存目录
@@ -2149,3 +2168,40 @@
   else console.error(msg);
 })();
 
+/* ==========================================================================
+   已收录曲目 / 歌单两个独立面（face-collection.js / face-playlists.js）
+   --------------------------------------------------------------------------
+   外壳 assets/ui/shell.js 在 window load 时建好 #v2wrap 与两个挂载点
+   #v2mount-collection / #v2mount-playlists，然后派发 nekofm:shell-ready。
+   这里收到信号后把两个面模块初始化到各自挂载点（与 library / ops 等面同一接线口径）。
+   两个面模块只往 __nekofmFaces 注册工厂、自己不自动运行，所以这里少调一个，
+   那个面就是一块空白 —— 缺席时必须响亮（console.error + toast）。
+   ========================================================================== */
+(function wireCurationFaces() {
+  let inited = false;
+  function mountCuration() {
+    if (inited) return;
+    const elC = document.getElementById('v2mount-collection');
+    const elP = document.getElementById('v2mount-playlists');
+    if (!elC || !elP) return; // 外壳还没建好：等 nekofm:shell-ready
+    const F = window.__nekofmFaces || {};
+    // 只传 confirm（页内确认框）；toast 由模块内部走 curation-kit 的 K.toast（页内可见 + 主日志）。
+    const base = { confirm: window.__nekofmConfirm };
+    let ok = true;
+    if (typeof F.collection === 'function') {
+      try { window.__nekofmFaces.collection(Object.assign({}, base, { mount: elC })); }
+      catch (e) { ok = false; console.error('[control] 初始化已收录曲目面失败：', e); }
+    } else { ok = false; console.error('[control] window.__nekofmFaces.collection 未加载（检查 control.html 脚本顺序）'); }
+    if (typeof F.playlists === 'function') {
+      try { window.__nekofmFaces.playlists(Object.assign({}, base, { mount: elP })); }
+      catch (e) { ok = false; console.error('[control] 初始化歌单面失败：', e); }
+    } else { ok = false; console.error('[control] window.__nekofmFaces.playlists 未加载（检查 control.html 脚本顺序）'); }
+    inited = true;
+    if (!ok) {
+      const msg = '已收录曲目 / 歌单面模块没加载完整 —— 新页面可能无法操作（检查 assets/ui/ 脚本）';
+      if (window.__nekofmToast) window.__nekofmToast(false, msg);
+    }
+  }
+  window.addEventListener('nekofm:shell-ready', mountCuration);
+  if (document.getElementById('v2wrap')) mountCuration();
+})();
