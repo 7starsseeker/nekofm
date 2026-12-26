@@ -143,6 +143,11 @@
       if (!ul.__litOwned) { ul.textContent = ''; ul.__litOwned = true; }
 
       const rows = [];
+      // 这些单元格的文字在 render() 之后整格写入，模板里不绑文本表达式。
+      // 原因：第三方日语注音脚本（如「片假名终结者」/ AdGuard 用户脚本）会把文本节点
+      // 拆成 <ruby>…<rt></rt></ruby> 等一串兄弟节点；lit 的文本绑定只改它最初创建的
+      // 那一个节点，被拆出去的旧节点会留在原地，下一首的名字就会和旧歌名粘在一起。
+      const texts = [];
       if (cur) {
         // 正在放的那首可能不在待播列表里（从「已播放」回退 / 手动播了队列之外的歌单）
         // —— 如实说明一句，免得用户以为列表丢歌
@@ -150,10 +155,12 @@
           : (cur.outsideKind === 'idle' ? '正在播放（列表之外的歌单）' : '正在播放（从已播放回退）');
         rows.push(html`<li class="q-current" data-cur="1">
           <span class="idx">▶</span>
-          <span class="nm" title=${cur.name}>${cur.name}</span>
-          <span class="by">${where}${cur.artistText ? ' · ' + cur.artistText : ''}</span>
-          ${cur.uname ? html`<span class="by">${cur.uname}</span>` : nothing}
+          <span class="nm" title=${cur.name}></span>
+          <span class="by"></span>
+          ${cur.uname ? html`<span class="by"></span>` : nothing}
         </li>`);
+        texts.push(cur.name || '', where + (cur.artistText ? ' · ' + cur.artistText : ''));
+        if (cur.uname) texts.push(cur.uname);
       }
       if (!items.length) {
         rows.push(html`<li><span class="tip">队列为空，等弹幕点歌或在上方点歌</span></li>`);
@@ -161,13 +168,25 @@
       items.forEach((it) => {
         rows.push(html`<li data-pos=${it.position}>
           <span class="idx">${it.position}</span>
-          <span class="nm" title=${it.name}>${it.name}</span>
-          <span class="by">${it.artistText || ''}</span>
-          ${it.uname ? html`<span class="by">${it.uname}</span>` : nothing}
+          <span class="nm" title=${it.name}></span>
+          <span class="by"></span>
+          ${it.uname ? html`<span class="by"></span>` : nothing}
         </li>`);
+        texts.push(it.name || '', it.artistText || '');
+        if (it.uname) texts.push(it.uname);
       });
 
       render(rows, ul);
+      const cells = ul.querySelectorAll('.nm, .by');
+      for (let i = 0; i < cells.length; i++) {
+        const el = cells[i];
+        const text = String(texts[i] == null ? '' : texts[i]);
+        // 只在期望值变化时整格重写。扩展改写后的 textContent 仍等于歌名（<rt> 还是空的），
+        // 但作者填过翻译后可能不同 —— 用自己记的期望值判断，避免每帧抹掉它的标注。
+        if (el.__queueText === text) continue;
+        el.textContent = text;
+        el.__queueText = text;
+      }
       ul.__q = { cur, items };
 
       // 监听器只挂一次（挂在 ul 上做事件委托）——

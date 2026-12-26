@@ -189,6 +189,11 @@ src/
 - `shell.js` 的 `__nekofmShowToast(ok, text)` 是 v2 唯一可见提示出口：`body#nkToasts`（`aria-live="polite"`，最多 4 条，成功约 3.6 秒、失败约 5.2 秒），位置在底栏上方（`bottom:190px`）不遮播放控件。`curation-kit.js` 的新页 toast 与 `face-library.js` 经 `__nekofmToast` 汇入；`control.js` 的 `log` 除写旧隐藏 `#log` 外也送可见提示，所以旧按钮不会只写日志像没反应。
 - `control.js` 的 `clientLog` 只写主进程日志，不经 `engine.notify` 回灌 `state.notices`；一次动作只由统一可见出口提示一次。`cache.setEnabled(on)` 同步使 `stats()` 摘要缓存失效；曲库管理开关防重入，保存请求期间禁用，按返回的真实配置回写 checkbox，失败回滚并提示。
 
+### 队列渲染与第三方注音扩展共存（0.9.1）
+
+- `assets/ui/face-live.js` 的 `paintQueueLit()` 仍用 lit-html 增量 patch 列表结构（行、按钮、选中态），但 `.nm` / `.by` 文本单元格在模板里留空：`render()` 之后按 `texts` 顺序整格写入 `textContent`，并用 `el.__queueText` 记住上次写入的期望值，只在期望值变化时重写。
+- 原因：日语注音类扩展（如 AdGuard 用户脚本「片假名终结者」）会把带片假名的文本节点替换成 `<ruby>…<rt></rt></ruby>` 等兄弟节点；lit-html 的文本绑定只更新它最初创建的单一文本节点，被拆出的旧内容会留在新标题之后，在交替「下一首 / 上一首」时累积。整格重写不依赖节点身份；比较依据是期望值而不是 DOM 的 `textContent`，因为扩展改写后歌名文本本身仍等于期望值，若每帧重写会抹掉它生成的注音。`.idx` 序号与静态标记不受影响，非 lit 的渲染路径每次重建列表，不需要改。
+
 ### 增量同步与下载账本（VoiceFox 借鉴）
 
 - `src/main/playlist-sync.js`：`playlistSyncPreview` 只读拉取网易云源歌单并与目标用户歌单对比，返回 added/existing/removed/unmatched/invalidRemote、映射与 `confirmToken`，不建目标不落盘不推基线。`playlistSyncApply` 必须持令牌并重新拉取重算，源或目标变化返回 `PLAN_CHANGED`；只追加新增完整快照并去重，不覆盖本地条目、远端移除不删本地。截断或缺 ID 视为不完整，不报告 removed、不推进基线。链接与基线在 `config.playlistSync.links`；首次同名目标复用、显式换目标重新绑定；写入失败回滚。仅支持网易云歌单，不做后台定时同步或跨进程锁。
