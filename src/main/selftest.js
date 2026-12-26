@@ -1231,7 +1231,7 @@ class SelfTest {
             e.queue.items = save.items; e.queue.current = save.current; e.queue.history = save.hist;
             return { ok: okIdle, detail: item ? `取到《${item.song.name}》并标记为闲时` : '没有取到曲目' };
           } },
-          { id: 'playSavedAck', name: '「播放已保存歌单」的失败要如实回、回执要带 from/total', run: () => {
+          { id: 'playSavedAck', name: '「播放已收录曲目」的失败要如实回、回执要带 from/total', run: () => {
             /**
              * 2026-09-26 用户报："点「播放已保存歌单」，出现 正在播放（第 undefined/undefined 首）"。
              *
@@ -1252,7 +1252,7 @@ class SelfTest {
             let want; let got;
             if (!hasList) {
               want = '列表为空要给出同步错误';
-              got = g && /已保存/.test(g.msg || '') ? '列表为空要给出同步错误' : `实际=${JSON.stringify(g)}`;
+              got = g && /已收录曲目.*空/.test(g.msg || '') ? '列表为空要给出同步错误' : `实际=${JSON.stringify(g)}`;
             } else {
               /**
                * 2026-09-26 定的规则：**直播中的手动选曲仅限闲时**。
