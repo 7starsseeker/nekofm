@@ -21,6 +21,15 @@ const BILI_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 /**
+ * `/api/command` 请求体字节上限。
+ * 歌单导入走这条命令（M3U 内容本身上限 2MB，UTF-8 中文 3 字节/字），
+ * 这里留出 JSON 转义与其它命令的余量；超过就回 413，不读进内存。
+ */
+const MAX_COMMAND_BYTES = 8 * 1024 * 1024;
+/** 只认本机回环 Host（防 DNS rebinding：外部域名解析到 127.0.0.1 时 Host 不是回环名） */
+const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|127\.0\.0\.2|localhost|\[::1\])(?::\d+)?$/;
+
+/**
  * 页面 CSP —— **专门用来挡住"劫持式脚本注入"**（2026-09-26 加）。
  *
  * 背景（实测踩到）：装了 AdGuard 之类的过滤软件后，它会往我们页面的 `<head>`
@@ -384,18 +393,81 @@ class AppServer {
     });
   }
 
+  /**
+   * 读完请求体并解析 JSON。返回 `{ ok:true, body }` 或 `{ ok:false, code, error }`（永不悬挂）。
+   * 历史实现按 UTF-16 码元累计 1e6 就 `req.destroy()`：既小于 M3U 的 2MB 上限，
+   * 又让 Promise 永远不 resolve；逐块字符串拼接还会把跨块的 UTF-8 多字节字符切坏。
+   * 现在按 Buffer 字节累计、整块再按 UTF-8 解码；超限/坏 JSON 明确回 413/400。
+   */
   _readBody(req) {
     return new Promise((resolve) => {
-      let b = '';
-      req.on('data', (c) => { b += c; if (b.length > 1e6) req.destroy(); });
-      req.on('end', () => {
-        try { resolve(b ? JSON.parse(b) : {}); } catch { resolve({}); }
+      let settled = false;
+      let tooLarge = false;
+      let size = 0;
+      const chunks = [];
+      const finish = (v) => { if (settled) return; settled = true; resolve(v); };
+      const tooLargeResult = () => ({
+        ok: false, code: 413,
+        error: `请求体过大（上限 ${MAX_COMMAND_BYTES / 1024 / 1024}MB）`,
       });
+      // 先看声明的 Content-Length：明知超限就不必接收。
+      const declared = Number(req.headers['content-length']);
+      if (Number.isFinite(declared) && declared > MAX_COMMAND_BYTES) {
+        tooLarge = true;
+        req.resume();
+        return finish(tooLargeResult());
+      }
+      req.on('data', (c) => {
+        if (settled || tooLarge) return;   // 超限后继续丢弃剩余块，不缓冲
+        const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+        size += buf.length;
+        if (size > MAX_COMMAND_BYTES) {
+          tooLarge = true;
+          chunks.length = 0;
+          finish(tooLargeResult());
+          return;
+        }
+        chunks.push(buf);
+      });
+      req.on('end', () => {
+        if (settled) return;
+        const raw = Buffer.concat(chunks).toString('utf8');
+        if (!raw.trim()) return finish({ ok: true, body: {} });
+        try {
+          finish({ ok: true, body: JSON.parse(raw) });
+        } catch {
+          finish({ ok: false, code: 400, error: '请求体不是合法的 JSON' });
+        }
+      });
+      req.on('error', () => finish({ ok: false, code: 400, error: '请求读取失败' }));
+      req.on('aborted', () => finish({ ok: false, code: 400, error: '请求被中断' }));
     });
   }
 
   async _command(req, res) {
-    const body = await this._readBody(req);
+    // /api/command 能改配置、清队列、切歌：只允许本机页面或本机无 Origin 客户端（工具/自检，Node fetch 不带 Origin）。
+    // 浏览器里任意网页发来的跨站请求一定带 Origin；只认 Host 为回环名且与 Origin 同主机。
+    // Content-Type 必须是 application/json：form / text/plain 的跨站"简单请求"不用预检，不能放进来。
+    const host = String(req.headers.host || '').toLowerCase();
+    if (!LOOPBACK_HOST_RE.test(host)) return this._json(res, { ok: false, error: 'forbidden host' }, 403);
+    const origin = req.headers.origin;
+    if (origin !== undefined) {
+      let sameOrigin = false;
+      try {
+        const o = new URL(origin);
+        sameOrigin = o.protocol === 'http:' && o.host.toLowerCase() === host;
+      } catch { sameOrigin = false; }
+      if (!sameOrigin) return this._json(res, { ok: false, error: 'forbidden origin' }, 403);
+    }
+    const ct = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (ct !== 'application/json') return this._json(res, { ok: false, error: 'Content-Type 必须是 application/json' }, 415);
+
+    const parsed = await this._readBody(req);
+    if (!parsed.ok) return this._json(res, { ok: false, error: parsed.error }, parsed.code);
+    const body = parsed.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return this._json(res, { ok: false, error: '请求体必须是 JSON 对象' }, 400);
+    }
     try {
       const out = await this.onCommand(body);
       this._json(res, { ok: true, result: out });

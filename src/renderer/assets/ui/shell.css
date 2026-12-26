@@ -86,12 +86,11 @@ html[data-v2="1"] body > header .pill.off { border-color: rgba(255, 139, 139, .2
 #v2wrap {
   grid-row: 2;
   display: grid;
-  grid-template-columns: 156px minmax(0, 1fr) 340px;
+  grid-template-columns: 156px minmax(0, 1fr);
   min-height: 0;
   overflow: hidden;
 }
-/* 只有直播台把宽度让给队列栏；其余面队列栏既隐藏也不占列 */
-#v2wrap:not([data-face="live"]) { grid-template-columns: 156px minmax(0, 1fr); }
+/* 右栏已退役：队列卡回到直播台主列末尾，所有面都只占「导航 + 主列」两列。 */
 #v2nav {
   display: flex;
   flex-direction: column;
@@ -292,20 +291,31 @@ html[data-v2="1"] .v2face > .card .v2-status {
 .v2-notes .tip b { color: #b9ccdb; font-weight: 600; }
 .v2-notes:not([open]) .tip { display: none; }
 
-/* ------------------------------------------------------------------ 直播台 */
+/* ------------------------------------------------------------------ 直播台
+   第一行：左边页头（面包屑 / 标题 / 副标题），右边直播状态卡（占原来页头右侧的空白区）。
+   下面：当前播放列表 → 点歌 / 检索 两张整行卡片纵向排布（先后由 shell.js 的 DOM 顺序决定）。 */
 .v2face[data-face="live"].active {
-  grid-template-columns: minmax(300px, .82fr) minmax(0, 1.38fr);
-  grid-template-areas: "hero hero" "status search";
-  align-items: stretch;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(330px, 40%);
+  align-items: start;
 }
-.v2face[data-face="live"] > #liveCard { grid-area: status; position: relative; overflow: hidden; padding: 22px 24px; border-color: #284252; background: radial-gradient(ellipse at 88% 0%, rgba(104, 209, 228, .16), transparent 58%), linear-gradient(155deg, #182632, #111923 72%); }
+.v2face[data-face="live"] > .v2-hero { grid-column: 1; grid-row: 1; }
+.v2face[data-face="live"] > .card:not(#liveCard) { grid-column: 1 / -1; }
+.v2face[data-face="live"] > #liveCard { grid-column: 2; grid-row: 1; position: relative; overflow: hidden; padding: 16px 20px 12px; border-color: #284252; background: radial-gradient(ellipse at 88% 0%, rgba(104, 209, 228, .16), transparent 58%), linear-gradient(155deg, #182632, #111923 72%); }
 .v2face[data-face="live"] > #liveCard::after { content: ''; position: absolute; right: -34px; bottom: -48px; width: 150px; height: 150px; border: 1px solid rgba(111, 216, 234, .12); border-radius: 50%; pointer-events: none; }
-.v2face[data-face="live"] > #liveCard > h2 { color: #9fdfea; letter-spacing: .08em; }
+.v2face[data-face="live"] > #liveCard > h2 { margin-bottom: 9px; color: #9fdfea; letter-spacing: .08em; }
 .v2face[data-face="live"] > #liveCard > .row { position: relative; z-index: 1; align-items: center; gap: 11px; margin-bottom: 0; }
 .v2face[data-face="live"] > #liveCard > .row .pill { padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; }
 .v2face[data-face="live"] > #liveCard > .row .tip { color: #a8bfd0; font-size: 12.5px; }
-.v2face[data-face="live"] > .card:not(#liveCard) { grid-area: search; }
+.v2face[data-face="live"] > #liveCard > .v2-notes { margin-top: 9px; }
+.v2face[data-face="live"] > #liveCard > .v2-notes > summary { padding: 5px 0 1px; }
 .v2face[data-face="live"] > .card:not(#liveCard) input[type=text] { min-height: 36px; }
+/* 队列卡：原来在右栏的样式（无边框的整列滚动）随卡片一起搬回主列，队列仍在卡内滚动。 */
+.v2face[data-face="live"] > .card:has(#queue) ul.q li { gap: 8px; padding: 8px 5px; border-bottom: 1px solid var(--v2-line-soft); font-size: 12.5px; }
+.v2face[data-face="live"] > .card:has(#queue) ul.q li:hover { background: rgba(111, 216, 234, .045); }
+.v2face[data-face="live"] > .card:has(#queue) ul.q li.q-current { padding-left: 9px; border-left: 2px solid var(--accent); border-radius: 7px; background: linear-gradient(90deg, rgba(111, 216, 234, .14), rgba(111, 216, 234, .015)); }
+.v2face[data-face="live"] > .card:has(#queue) ul.q .idx { color: #688196; }
+.v2face[data-face="live"] > .card:has(#queue) ul.q .by { color: #8196ab; }
 
 /* ------------------------------------------------------------------ 曲库管理 */
 .v2face[data-face="library"].active {
@@ -410,15 +420,9 @@ html[data-v2="1"] #v2wrap ul::-webkit-scrollbar-thumb,
 html[data-v2="1"] #v2wrap .log::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 99px; background: #2b3e50; background-clip: padding-box; }
 html[data-v2="1"] #v2main::-webkit-scrollbar-thumb:hover { background: #3c546b; background-clip: padding-box; }
 
-/* ------------------------------------------------------------------ 中等窗口 */
-@media (max-width: 1400px) {
-  .v2face[data-face="live"].active { grid-template-columns: minmax(0, 1fr); grid-template-areas: "hero" "status" "search"; }
-}
-
 /* ------------------------------------------------------------------ 窄窗（最小 920） */
 @media (max-width: 1180px) {
-  #v2wrap { grid-template-columns: 72px minmax(0, 1fr) 300px; }
-  #v2wrap:not([data-face="live"]) { grid-template-columns: 72px minmax(0, 1fr); }
+  #v2wrap { grid-template-columns: 72px minmax(0, 1fr); }
   #v2nav { padding: 14px 5px; }
   #v2nav .v2-nav-btn { padding: 9px 2px; font-size: 11.5px; text-align: center; white-space: nowrap; }
   #v2nav .v2-nav-btn.active::before { left: 50%; top: auto; bottom: 2px; width: 14px; height: 2px; margin: 0 0 0 -7px; }

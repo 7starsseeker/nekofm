@@ -101,10 +101,14 @@ src/
 「旧版界面」入口、`NEKOFM_CONTROL_PAGE` 分叉及其 v1 DOM/CSS/JS 已全部删除；访问 `/` 会
 302 到 `/console` 并保留查询串，Electron 控制窗口恒定加载 `/console`。
 
-- **外壳**：`assets/ui/shell.js` 建左侧导航、舞台与队列，并按 `FACES` 把卡片分到
+- **外壳**：`assets/ui/shell.js` 建左侧导航与主舞台，并按 `FACES` 把卡片分到
   七个面：直播台 / 已收录曲目 / 曲库管理 / 歌单 / 叠加层 / 审核诊断 / 设置（设置钉底部）。
-  直播台是双列卡片台；直播台以外的原生面为全宽单列流，标题、主操作、卡片栅格由
-  `shell.css` 按 `:has()` 归位。**队列右栏只在直播台显示**；已收录与歌单使用各自的整页面板。
+  **`#v2rail` 队列右栏已退役**（清空并 `hidden`），`#v2wrap` 恒为「导航 + 主列」两列
+  `156px minmax(0,1fr)`，`≤1180px` 导航收窄为 `72px`；队列卡由 `shell.js` 的「当前播放列表 / 队列」
+  前缀分支追加到直播台主列，卡片内 `ul.q` 仍独立滚动。直播台用 grid 排布：第一行左侧是
+  `.v2-hero` 页头（面包屑 / 标题 / 副标题），右侧是 `#liveCard` 直播状态卡（占原页头右侧空白）；
+  其下「当前播放列表」「点歌 / 检索」两张整行卡片按此顺序纵向排布，不再左右并排。其余原生面
+  为全宽单列流，标题、主操作、卡片栅格由 `shell.css` 按 `:has()` 归位；已收录与歌单使用各自的整页面板。
   `collection` 与 `playlists` 是 `mount:true` 的整页新面，分别挂到 `#v2mount-collection`
   与 `#v2mount-playlists`，不占用旧卡片前缀表；其他卡片仍按 h2 前缀归一。面记住在
   `localStorage.nekofm.face`，失效值回落到直播台。
@@ -140,8 +144,28 @@ src/
   `src/main/commands.js` 接线，写成功才 `saveConfig`。孤儿缓存清理的保留集合包含已收录、收藏、
   当前播放**和用户歌单快照**，不能把只存在于歌单里的在线曲缓存误删。
 - M3U 导入第一版只还原**本机绝对路径音频**；远端曲条目导出为 `#NEKOFM` 注释以便说明来源，
-  再导入时跳过远端条目并在返回的 `skipped` 中如实报告，不伪造在线曲。M3U 跨来源不回写；
+  再导入时跳过远端条目并在返回的 `skipped` 中如实报告，不伪造在线曲。导入只解析文本并写歌单快照，
+  不读取目标音频文件、不联网抓取、不执行内容。**导入边界**：前端 `face-playlists.js` 在 `await f.text()`
+  之前按 `IMPORT_MAX_BYTES = 2 * 1024 * 1024` 预检 `file.size`；`user-playlists.js` 用
+  `Buffer.byteLength(content,'utf8') > MAX_M3U_BYTES` 复验字节数（防中文 / emoji 绕过字符上限），
+  最多 `MAX_M3U_ENTRIES = 5000` 条；`parseExtinf` 把歌名 / 歌手截到 `MAX_M3U_TITLE = 200` /
+  `MAX_M3U_ARTIST = 120` 码点，`#PLAYLIST` 名截到 `MAX_NAME = 60` 码点，规范化后路径超过
+  `MAX_M3U_PATH = 1024` 字符的条目直接跳过（不截断路径）；路径仍必须通过 Windows 绝对路径 /
+  `file://` 校验并按 `pathKey` 去重。M3U 跨来源不回写；
   0.9.0 的增量同步只支持网易云源歌单 → 用户歌单的同源增量（见下），不做跨来源 Diff 或后台定时同步。
+
+### `/api/command` 请求边界
+
+- `src/main/server.js` 的 `MAX_COMMAND_BYTES = 8 * 1024 * 1024`。`_readBody` 用 Buffer 分块累计原始字节，
+  `Content-Length` 已超限时 `req.resume()` 排空并立即返回 413；分块累计超限时清空缓冲、置 `tooLarge`、
+  继续丢弃后续块并返回 413，不再把超限内容留在内存里。未超限时整块 `Buffer.concat(...).toString('utf8')`
+  再 `JSON.parse`，多字节 UTF-8 跨块不会被截坏；空体 `{}`、坏 JSON 400、非对象 / 数组 400，
+  `error` / `aborted` 也立即结束，Promise 不悬挂。
+- `_command` 依次校验：`Host` 必须匹配回环名（`127.0.0.1` / `127.0.0.2` / `localhost` / `[::1]` 可带端口），
+  否则 403（防 DNS rebinding）；存在 `Origin` 时必须是 `http:` 且 `URL.host` 与 `Host` 相同，否则 403；
+  `Content-Type` 去掉参数后必须是 `application/json`，否则 415（阻断跨站表单 / `text/plain` 简单请求）。
+  Node CLI / 自检等不带 `Origin` 的本机调用照常。`_json` 的 `Access-Control-Allow-Origin: *` 未改，
+  但跨站带自定义 JSON 头的请求仍需预检，而上述校验会把跨站 `Origin` 拒在 403。
 
 ### 直播闲时与手动播放解耦
 

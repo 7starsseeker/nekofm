@@ -18,6 +18,9 @@
 
   const SWATCHES = ['#3fb8cf', '#46b889', '#e0a548', '#e06c6c', '#9d7fe8', '#e37fb4', '#5286e8', '#7c8ea3'];
   const THEME_FALLBACK = '#3fb8cf';
+  // M3U 文件导入上限，与主进程 user-playlists.js 的 MAX_M3U_BYTES 保持一致；
+  // 在 File.text() 把整份文件读进内存之前就拦掉，避免超大文件先占满渲染进程再在后端被拒。
+  const IMPORT_MAX_BYTES = 2 * 1024 * 1024;
   const SORT_OPTS = [
     ['title', '标题'], ['artist', '歌手'], ['album', '专辑'], ['duration', '时长'], ['source', '来源'], ['added', '加入时间'],
   ];
@@ -1613,6 +1616,12 @@
         const errEl = els.layer.querySelector('#nkmImportFileErr'); const info = els.layer.querySelector('#nkmImportFileInfo'); const sb = els.layer.querySelector('#nkmImportSubmit');
         if (errEl) errEl.textContent = '';
         if (!f) { m.content = ''; m.filename = ''; if (info) info.textContent = '尚未选择文件'; if (sb) sb.disabled = true; return; }
+        if (f.size > IMPORT_MAX_BYTES) {
+          m.content = ''; m.filename = ''; t.value = '';
+          if (errEl) errEl.textContent = 'M3U 文件过大（上限 2MB，当前 ' + f.size.toLocaleString() + ' 字节）';
+          if (info) info.textContent = '尚未选择文件'; if (sb) sb.disabled = true;
+          return;
+        }
         try {
           const text = await f.text();
           if (S.modal !== m) return;

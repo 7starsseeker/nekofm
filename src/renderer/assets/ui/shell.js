@@ -4,7 +4,7 @@
    本脚本**不重新实现任何功能**：卡片标记留在 control.html 里，事件绑定留在
    control.js / 各面模块里，这里只做：
      ① 把卡片按「使用频次 × 作用域」分到固定的面；
-     ② 把队列从卡片提成右栏，只在直播台显示；其它面用满整行宽度；
+      ② 队列卡归到直播台主列末尾，与其它卡片一起上下排布（右栏已退役）；
      ③ 把常驻说明折叠成每卡一行「说明」；
      ④ 构建「已收录曲目」「歌单」两个独立面并交给 face-collection.js /
         face-playlists.js 挂载（window.__nekofmFaces）；
@@ -135,13 +135,17 @@
     }
 
     var unmatched = [];
+    var liveSearchCard = null;
     all.forEach(function (card) {
       var t = titleOf(card);
-      if (t.indexOf('当前播放列表') === 0 || t.indexOf('队列') === 0) { rail.appendChild(card); return; }
+      if (t.indexOf('当前播放列表') === 0 || t.indexOf('队列') === 0) { faceEls.live.appendChild(card); return; }
       var key = faceOf(card);
       if (!key) { unmatched.push(t); key = 'ops'; }
       faceEls[key].appendChild(card);
+      if (key === 'live' && t.indexOf('点歌 / 检索') === 0) liveSearchCard = card;
     });
+    /* 直播台 DOM 顺序：直播状态 → 当前播放列表（上面队列分支先追加）→ 点歌 / 检索（挪到最下面） */
+    if (liveSearchCard) faceEls.live.appendChild(liveSearchCard);
 
     /* -------------------------------------------------- 3) 说明折叠
        只搬卡片直接子级的 div.tip；.v2-keep 是必须常驻可见的状态行。 */
@@ -333,7 +337,7 @@
         if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
       });
       wrap.dataset.face = key;
-      rail.hidden = key !== 'live';
+      rail.hidden = true;
       mainEl.scrollTop = 0;
       try { localStorage.setItem('nekofm.face', key); } catch (e) { /* 忽略 */ }
       // 通知对应面刷新（face-collection / face-playlists 监听后各自 refresh）

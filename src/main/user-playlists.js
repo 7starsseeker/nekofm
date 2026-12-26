@@ -20,6 +20,10 @@ const MAX_DESC = 300;
 const MAX_THEME = 32;
 const MAX_M3U_BYTES = 2 * 1024 * 1024;
 const MAX_M3U_ENTRIES = 5000;
+/** 导入时单个字段的字符上限：防止一条超长 EXTINF / 超长路径把歌单和配置撑爆 */
+const MAX_M3U_TITLE = 200;
+const MAX_M3U_ARTIST = 120;
+const MAX_M3U_PATH = 1024;
 const SORT_FIELDS = ['title', 'artist', 'album', 'duration', 'addedAt', 'source'];
 const COLLATOR_OPTS = { numeric: true, sensitivity: 'base' };
 
@@ -564,11 +568,11 @@ function parseExtinf(display) {
   if (!d) return { artist: '', title: '' };
   const idx = d.indexOf(' - ');
   if (idx > 0) {
-    const artist = d.slice(0, idx).trim();
-    const title = d.slice(idx + 3).trim();
+    const artist = truncateCp(d.slice(0, idx).trim(), MAX_M3U_ARTIST);
+    const title = truncateCp(d.slice(idx + 3).trim(), MAX_M3U_TITLE);
     if (title) return { artist, title };
   }
-  return { artist: '', title: d };
+  return { artist: '', title: truncateCp(d, MAX_M3U_TITLE) };
 }
 
 /** 收集已有本地歌曲的完整元数据快照（savedPlaylist + 所有用户歌单） */
@@ -590,7 +594,8 @@ function localMetadataIndex(config) {
 
 function importPlaylistM3u(config, { content, name } = {}) {
   if (typeof content !== 'string') return fail('M3U 内容必须是文本');
-  if (content.length > MAX_M3U_BYTES) return fail(`M3U 内容过大（上限 ${Math.round(MAX_M3U_BYTES / 1024 / 1024)}MB）`);
+  // 按 UTF-8 字节数算，不是 JS 的 UTF-16 码元数：中文一个字符占 3 字节，按 length 判会放进来三倍体积。
+  if (Buffer.byteLength(content, 'utf8') > MAX_M3U_BYTES) return fail(`M3U 内容过大（上限 ${Math.round(MAX_M3U_BYTES / 1024 / 1024)}MB）`);
   const list = ensureList(config);
   let explicitName = null;
   if (name !== undefined && name !== null) {
@@ -623,7 +628,7 @@ function importPlaylistM3u(config, { content, name } = {}) {
         const duration = dm ? Number(dm[1]) : -1;
         pending = { duration: Number.isFinite(duration) ? duration : -1, display };
       } else if (/^#PLAYLIST:/i.test(line)) {
-        if (!playlistName) playlistName = cleanInline(line.slice('#PLAYLIST:'.length));
+        if (!playlistName) playlistName = truncateCp(cleanInline(line.slice('#PLAYLIST:'.length)), MAX_NAME);
       } else if (/^#NEKOFM:/i.test(line)) {
         // 本应用导出的远程条目（无本地直链）—— 导入时明确跳过
         skipped += 1;
@@ -650,6 +655,8 @@ function importPlaylistM3u(config, { content, name } = {}) {
       file = normalizeWindowsPath(line);
       if (!file) { skipped += 1; continue; }
     }
+    // 路径超长直接跳过（不截断：截出来的路径指向别的文件，比跳过更危险）
+    if (file.length > MAX_M3U_PATH) { skipped += 1; continue; }
     const key = pathKey(file);
     if (seenPaths.has(key)) { skipped += 1; continue; }
     seenPaths.add(key);
@@ -661,7 +668,7 @@ function importPlaylistM3u(config, { content, name } = {}) {
       song.source = 'local';
       song.id = file;
       song.file = file;
-      if (!song.name && !song.title) song.name = song.title = ext.title || path.win32.basename(file, path.win32.extname(file));
+      if (!song.name && !song.title) song.name = song.title = ext.title || truncateCp(path.win32.basename(file, path.win32.extname(file)), MAX_M3U_TITLE);
       if (!song.title && song.name) song.title = song.name;
       if (!song.name && song.title) song.name = song.title;
       if (!song.artistText && ext.artist) {
@@ -670,7 +677,7 @@ function importPlaylistM3u(config, { content, name } = {}) {
       }
     } else {
       const base = path.win32.basename(file, path.win32.extname(file)) || file;
-      const title = ext.title || base;
+      const title = ext.title || truncateCp(base, MAX_M3U_TITLE);
       song = {
         source: 'local', id: file, file,
         name: title, title,
