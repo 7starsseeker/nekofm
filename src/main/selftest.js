@@ -793,17 +793,20 @@ class SelfTest {
           } },
           { id: 'controlDom', name: '控制台含本地音乐入口与各功能面板', run: async () => {
             const html = await (await fetch(base + '/')).text();
+            // v2 的侧栏导航与「已收录曲目」整页由独立脚本渲染，不在静态 HTML 里。
+            const shellJs = await (await fetch(base + '/assets/ui/shell.js')).text();
+            const collectionJs = await (await fetch(base + '/assets/ui/face-collection.js')).text();
             const need = [
               ['打开音乐文件', 'id="btnOpenFiles"'], ['打开音乐文件夹', 'id="btnOpenFolder"'],
               ['曲库列表', 'id="localList"'], ['测试中心', 'id="tcRunAll"'],
               ['黑名单', 'id="blList"'], ['歌单导入', 'id="btnPlImport"'],
               ['信息栏设置', 'id="btnSaveInfoBar"'],
               ['关闭叠加层预览', 'id="btnOverlayHide"'],
-              // 分页与底部固定播放器
-              ['分页导航', 'id="tabs"'], ['底部播放器', 'id="playerBar"'],
-              ['直播状态开关', 'id="btnToggleLive"'], ['播放已保存歌单', 'id="btnPlaySaved"'],
+              // 侧栏导航与底部固定播放器
+              ['侧栏导航', 'v2-nav-btn', shellJs], ['底部播放器', 'id="playerBar"'],
+              ['直播状态开关', 'id="btnToggleLive"'], ['播放已保存歌单', 'id="btnPlaySaved"', collectionJs],
             ];
-            const miss = need.filter(([, id]) => !html.includes(id)).map(([n]) => n);
+            const miss = need.filter(([, marker, source = html]) => !source.includes(marker)).map(([n]) => n);
             // 本地文件入口只该有**一套**（同一页出现两套一样的按钮会让人犹豫点哪个）
             const dupOpen = (html.match(/id="btnOpenFiles/g) || []).length;
             const dupFolder = (html.match(/id="btnOpenFolder"/g) || []).length;

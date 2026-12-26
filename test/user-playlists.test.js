@@ -197,7 +197,9 @@ test('快照独立：深拷贝、跨歌单可重复、删除/修改歌单或已�
   a.name = '外部改了';
   a.title = '外部改了';
   a.album = '外部改了';
+  // 创建结果保留原始快照；读取视图另行派生可播放封面（无封面时为空字符串）
   assert.deepEqual(p1.playlist.songs[0].song, localSong('甲', { album: '原专辑' }));
+  assert.deepEqual(engine.config.userPlaylists[0].songs[0].song, localSong('甲', { album: '原专辑' }));
   // 改返回值视图 → 不影响内部存储
   p1.playlist.songs[0].song.name = '视图改了';
   assert.equal(engine.config.userPlaylists[0].songs[0].song.name, '甲');
@@ -222,7 +224,7 @@ test('快照独立：深拷贝、跨歌单可重复、删除/修改歌单或已�
   const removedSaved = engine.savedRemoveAt(1);
   assert.equal(removedSaved.ok, true);
   assert.equal(engine.getPlaylist(p1.playlist.id).playlist.count, 1);
-  assert.deepEqual(engine.getPlaylist(p1.playlist.id).playlist.songs[0].song, localSong('甲', { album: '原专辑' }));
+  assert.deepEqual(engine.getPlaylist(p1.playlist.id).playlist.songs[0].song, { ...localSong('甲', { album: '原专辑' }), cover: '' });
 
   // 重命名/删除歌单不影响已收录、其他歌单、也不改旧 playlists
   engine.savedAdd(localSong('已收录甲', { album: '已收录专辑' }));
