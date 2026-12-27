@@ -34,6 +34,15 @@
     let queueFetchSeq = 0;
     /** 上次渲染用的队列变更签名（服务端算的 rev），变了才重画 */
     let _qRev = null;
+    /**
+     * 「当前待播放列表」：正在放歌单 / 已收录曲目 / 闲时歌单时，由服务端 pending
+     * 给出那份列表的待播曲目（state 里只带前 8 条 + rev，完整列表按需拉）。
+     */
+    let pendingView = null;
+    let pendingFetchSeq = 0;
+    let _pRev = null;
+    /** 点歌队列默认说明（切换列表来源后要能还原；从 DOM 里取，避免两处文案漂移） */
+    const QUEUE_HINT_DEFAULT = $('qHint') ? $('qHint').textContent : '';
 
     /**
      * 拉一份**完整**的当前播放列表。
@@ -47,6 +56,15 @@
       const d = (r && r.result) || {};
       if (!d.ok) return;
       queueView = { current: d.current || null, items: d.items || [], total: d.total || 0 };
+    }
+    /** 拉一份完整的「当前待播放列表」（同样用序号防乱序） */
+    async function refreshPending() {
+      const my = ++pendingFetchSeq;
+      const r = await api({ action: 'listPending' });
+      if (my !== pendingFetchSeq) return;
+      const d = (r && r.result) || {};
+      if (!d.ok) return;
+      pendingView = d;
     }
     // 宿主 renderState 与曲库面的动作都要能主动拉一次
     window.__nekofmRefreshQueue = refreshQueue;
@@ -136,8 +154,58 @@
      * 来回避"整列重建把 mousedown/mouseup 之间的节点换掉"的毛病。
      * lit 本身就是最小 diff、节点复用，这两个 hack 在 v2 侧可以退休。
      */
-    function paintQueueLit(ul, cur, items) {
+    function queueCurSig(cur, items) {
+      if (cur) {
+        return `cur:${cur.key || ''}|${cur.name || ''}|${cur.uname || ''}`;
+      }
+      const playing = (items || []).find((it) => it && it.playing === true);
+      return playing
+        ? `item:${playing.key || ''}|${playing.position || ''}|${playing.name || ''}`
+        : 'none';
+    }
+    /**
+     * 重画前抓滚动状态：
+     *   · 同一份列表、同一首当前曲 → 保留用户滚动位置（不能因为刷新列表回到最前面）
+     *   · 当前曲变化 / 首次进入 / 换列表 → 把当前高亮行滚到可见（随当前歌曲走）
+     */
+    function queueScrollBefore(ul, opts, cur, items) {
+      const kind = opts.kind || 'queue';
+      const viewId = String(opts.viewId || kind);
+      const curSig = queueCurSig(cur, items);
+      const prev = ul.__qScroll || null;
+      const sameView = !!(prev && prev.viewId === viewId && prev.kind === kind);
+      return {
+        kind, viewId, curSig, sameView, prevTop: ul.scrollTop,
+        curChanged: !prev || !sameView || prev.curSig !== curSig,
+      };
+    }
+    function queueScrollAfter(ul, view) {
+      if (!ul || !view) return;
+      if (view.sameView && !view.curChanged) {
+        ul.scrollTop = view.prevTop;
+      } else if (view.curChanged) {
+        ul.scrollTop = view.sameView ? view.prevTop : 0;
+        const row = ul.querySelector('li.q-current');
+        if (row && ul.clientHeight > 0) {
+          const ur = ul.getBoundingClientRect();
+          const rr = row.getBoundingClientRect();
+          const pad = 4;
+          let delta = 0;
+          if (rr.top < ur.top + pad) delta = rr.top - (ur.top + pad);
+          else if (rr.bottom > ur.bottom - pad) delta = rr.bottom - (ur.bottom - pad);
+          if (delta) ul.scrollTop = Math.max(0, ul.scrollTop + delta);
+        } else if (!view.sameView) {
+          ul.scrollTop = 0;
+        }
+      }
+      ul.__qScroll = { viewId: view.viewId, kind: view.kind, curSig: view.curSig };
+    }
+
+    function paintQueueLit(ul, cur, items, opts = {}) {
       const { html, render, nothing } = window.__nekofmLit;
+      const kind = opts.kind || 'queue';
+      const emptyTip = opts.emptyTip || '队列为空，等弹幕点歌或在上方点歌';
+      const scrollView = queueScrollBefore(ul, opts, cur, items);
       // 首次由 lit 接管时，容器里可能还留着第一帧（lit 未加载时）纯 DOM 拼的行 ——
       // 先清一次，保证同一行不会出现两份。
       if (!ul.__litOwned) { ul.textContent = ''; ul.__litOwned = true; }
@@ -163,11 +231,12 @@
         if (cur.uname) texts.push(cur.uname);
       }
       if (!items.length) {
-        rows.push(html`<li><span class="tip">队列为空，等弹幕点歌或在上方点歌</span></li>`);
+        rows.push(html`<li><span class="tip">${emptyTip}</span></li>`);
       }
       items.forEach((it) => {
-        rows.push(html`<li data-pos=${it.position}>
-          <span class="idx">${it.position}</span>
+        const playing = it.playing === true;
+        rows.push(html`<li class=${playing ? 'q-current' : ''} data-pos=${it.position}>
+          <span class="idx">${playing ? '▶' : it.position}</span>
           <span class="nm" title=${it.name}></span>
           <span class="by"></span>
           ${it.uname ? html`<span class="by"></span>` : nothing}
@@ -187,7 +256,8 @@
         el.textContent = text;
         el.__queueText = text;
       }
-      ul.__q = { cur, items };
+      ul.__q = { cur, items, kind };
+      queueScrollAfter(ul, scrollView);
 
       // 监听器只挂一次（挂在 ul 上做事件委托）——
       // 每次右键现造动作节点：这些动作用完就丢，不会随 10Hz 反复创建。
@@ -199,6 +269,33 @@
           if (!li || !ctxMenu || !ul.__q) return;
           e.preventDefault();
           e.stopPropagation();
+          // 已收录曲目 / 用户歌单 / 闲时歌单的「待播放列表」：可立刻播放、可从来源里真正移出
+          if (ul.__q.kind === 'manual' || ul.__q.kind === 'idle') {
+            const it = (ul.__q.items || []).find((x) => String(x.position) === String(li.dataset.pos));
+            if (!it) return;
+            ctxMenu.openCtx(e.clientX, e.clientY,
+              `${it.name}${it.uname ? ' · ' + it.uname : ''}`, [
+                {
+                  label: '立刻播放',
+                  title: '马上播放这首，随后仍按当前播放模式接着走',
+                  run: () => { api({ action: 'playPending', key: it.key }); },
+                },
+                '-',
+                {
+                  label: '从列表中移出',
+                  danger: true,
+                  title: '从本次播放会话的待播放列表中移出这首（不改动原歌单与已收录曲目）；正在放的这首会播完，下一首按剩余列表接着来',
+                  run: async () => {
+                    const r = await api({ action: 'removePending', key: it.key });
+                    const res = r && r.result;
+                    if (res && !res.ok && res.msg) log('warn', res.msg);
+                  },
+                },
+              ]);
+            return;
+          }
+          // 其余只读待播视图不挂菜单：置顶、拉黑、撤下只属于点歌队列
+          if (ul.__q.kind !== 'queue') return;
           if (li.dataset.cur) {
             const cur0 = ul.__q.cur;
             if (!cur0) return;
@@ -221,6 +318,77 @@
     }
 
     function renderQueue(s) {
+      /**
+       * 空场（没有在播曲目、也没有任何待播任务，实际只出现在刚启动）：
+       * 上一首 / 下一首没有可操作的对象，禁用掉，避免误点去起播旧逻辑的闲时歌单；
+       * 想开始听歌就点「播放/暂停」，服务端会从已收录曲目里随机起播一首。
+       */
+      const vacant = !!(s && s.player && s.player.vacant);
+      const btnPrev = $('btnPrev');
+      const btnSkip = $('btnSkip');
+      if (btnPrev) {
+        btnPrev.disabled = vacant;
+        btnPrev.title = vacant ? '还没有在播或待播的歌：先在「已收录曲目」选一首，或直接点「播放/暂停」随机开始' : '上一首';
+      }
+      if (btnSkip) {
+        btnSkip.disabled = vacant;
+        btnSkip.title = vacant ? '还没有在播或待播的歌：先在「已收录曲目」选一首，或直接点「播放/暂停」随机开始' : '下一首（工具本地操作，不受弹幕权限限制）';
+      }
+      const p = (s && s.pending) || null;
+      const pKind = p && (p.kind === 'manual' || p.kind === 'idle') ? p.kind : null;
+      const cnt = $('qCount');
+      const titleEl = $('qTitle');
+      const hintEl = $('qHint');
+      const actionsEl = $('qActions');
+      const ul = $('queue');
+
+      /**
+       * 正在放**歌单 / 已收录曲目 / 闲时歌单**（而不是点歌队列）：
+       * 卡片显示这份列表的「当前待播放列表」——第一行是正在放的那首，下面是它后面要播的曲目。
+       * 这份列表是只读序列（右键置顶/拉黑只属于点歌队列），所以隐藏队列动作行。
+       */
+      if (pKind) {
+        if (p.rev && p.rev !== _pRev) {
+          _pRev = p.rev;
+          refreshPending();
+        }
+        // 状态里的 pending 只带前 8 条：新 rev 到达、完整列表还在拉取时，继续展示上一份同来源的完整列表，
+        // 不能用 8 条快照把长列表瞬间截短（浏览器会把 scrollTop 夹回去，看起来就像自己滚回了顶部）。
+        const pv = (pendingView && pendingView.rev === p.rev)
+          ? pendingView
+          : (pendingView && pendingView.kind === pKind && pendingView.title === p.title
+            && pendingView.staticRange === p.staticRange ? pendingView : p);
+        // 非直播的手动播放：列表是固定的「播放范围」，当前曲在列表内用 ▶ 标出（不再单独占第一行）
+        const isStaticRange = pv.staticRange === true;
+        if (titleEl) titleEl.textContent = '当前待播放列表';
+        if (cnt) cnt.textContent = isStaticRange ? `（共 ${pv.total || 0} 首）` : `（待播 ${pv.total || 0} 首）`;
+        if (hintEl) {
+          const src = pv.title && pv.title !== pv.label ? pv.title : pv.label;
+          hintEl.textContent = isStaticRange
+            ? `正在播放：${src}。这里列出完整播放范围（共 ${pv.total || 0} 首），已播放的曲目保留在列表中${pv.repeatOne ? '（单曲循环中：将一直重复当前曲目）' : ''}。`
+            : `正在播放：${src}。下面列出这份列表接下来要播的曲目${pv.repeatOne ? '（单曲循环中：将一直重复当前曲目）' : ''}。`;
+        }
+        if (actionsEl) actionsEl.style.display = 'none';
+        if (!ul) return;
+        const items = pv.items || [];
+        const cur = isStaticRange ? null : (pv.current || null);
+        const emptyTip = isStaticRange
+          ? '播放列表为空'
+          : pv.repeatOne
+          ? '单曲循环中：将一直重复播放当前曲目'
+          : '本轮已播到最后一首，播完后会重新开始一轮';
+        const viewId = `pending|${pKind}|${pv.title || pv.label || ''}|${pv.staticRange ? 's' : 'd'}`;
+        _lastQueue = { cur, items, kind: pKind, emptyTip, viewId };
+        if (window.__nekofmLit && typeof window.__nekofmLit.render === 'function'
+          && typeof window.__nekofmLit.html === 'function') {
+          paintQueueLit(ul, cur, items, { kind: pKind, emptyTip, viewId });
+        } else {
+          paintQueuePlain(ul, cur, items, { kind: pKind, emptyTip, viewId });
+        }
+        return;
+      }
+
+      // ---- 点歌队列（或空闲）：与原来一致
       const q = (s && s.queue) || {};
       /**
        * 状态广播里只带**前 8 条**（10Hz，刻意压载荷），队列长了就看不到后续项
@@ -236,32 +404,42 @@
         refreshQueue();
       }
       const qv = queueView || { current: q.current || null, items: q.items || [], total: q.total || 0 };
-      const cnt = $('qCount');
+      if (titleEl) titleEl.textContent = '当前播放列表';
       if (cnt) cnt.textContent = `（待播 ${qv.total} 首）`;
-      const ul = $('queue');
+      if (actionsEl) actionsEl.style.display = '';
+      if (hintEl) {
+        // 非直播时在控制台点歌会抢占本地播放：告诉操作者点歌队列播完会回到哪里
+        hintEl.textContent = (p && p.kind === 'queue' && p.resume)
+          ? `点歌队列播完后将回到「${p.resume.label}」继续播放${p.resume.name ? `《${p.resume.name}》` : '被打断的那首'}。`
+          : QUEUE_HINT_DEFAULT;
+      }
       if (!ul) return;
 
       // **正在播放的那首也要显示出来**：它已被 queue.next() 从待播里取出，
       // 只渲染 items 的话，用户点完歌立刻看到"队列为空"，会以为没点上（实测被反馈）。
       const items = qv.items || [];
       const cur = qv.current;
+      const emptyTip = '队列为空，等弹幕点歌或在上方点歌';
 
       /* 唯一渲染路径：lit 已就绪走 patch（节点复用，10Hz 不重建）；
          lit 还没到（type=module，比 classic script 晚）时先用纯 DOM 占位，
          `nekofm:lit-ready` 到达后立即用同一份队列数据重画。行内零控件，动作只在右键菜单。 */
-      _lastQueue = { cur, items };
+      _lastQueue = { cur, items, kind: 'queue', emptyTip, viewId: 'queue' };
       if (window.__nekofmLit && typeof window.__nekofmLit.render === 'function'
         && typeof window.__nekofmLit.html === 'function') {
-        paintQueueLit(ul, cur, items);
+        paintQueueLit(ul, cur, items, { kind: 'queue', emptyTip, viewId: 'queue' });
       } else {
-        paintQueuePlain(ul, cur, items);
+        paintQueuePlain(ul, cur, items, { kind: 'queue', emptyTip, viewId: 'queue' });
       }
     }
 
     /** lit 未就绪时的纯 DOM 占位（textContent，无 innerHTML）。 */
-    function paintQueuePlain(ul, cur, items) {
+    function paintQueuePlain(ul, cur, items, opts = {}) {
+      const kind = opts.kind || 'queue';
+      const emptyTip = opts.emptyTip || '队列为空，等弹幕点歌或在上方点歌';
+      const scrollView = queueScrollBefore(ul, opts, cur, items);
       ul.textContent = '';
-      ul.__q = { cur, items };
+      ul.__q = { cur, items, kind };
       const mk = (tag, cls, text) => {
         const el = document.createElement(tag);
         if (cls) el.className = cls;
@@ -281,18 +459,20 @@
       }
       if (!items.length) {
         const li = mk('li');
-        li.appendChild(mk('span', 'tip', '队列为空，等弹幕点歌或在上方点歌'));
+        li.appendChild(mk('span', 'tip', emptyTip));
         ul.appendChild(li);
       }
       items.forEach((it) => {
-        const li = mk('li');
+        const playing = it.playing === true;
+        const li = mk('li', playing ? 'q-current' : '');
         li.dataset.pos = String(it.position);
-        li.appendChild(mk('span', 'idx', it.position));
+        li.appendChild(mk('span', 'idx', playing ? '▶' : it.position));
         li.appendChild(mk('span', 'nm', it.name)).title = it.name || '';
         li.appendChild(mk('span', 'by', it.artistText || ''));
         if (it.uname) li.appendChild(mk('span', 'by', it.uname));
         ul.appendChild(li);
       });
+      queueScrollAfter(ul, scrollView);
     }
 
     // lit 是 type=module，到达晚于本模块：到了就把队列按最新数据重画一次
@@ -300,7 +480,11 @@
     window.addEventListener('nekofm:lit-ready', () => {
       const ul = $('queue');
       if (!ul || !_lastQueue) return;
-      try { paintQueueLit(ul, _lastQueue.cur, _lastQueue.items); } catch (e) { console.error('[live] lit ready 重画队列失败', e); }
+      try {
+        paintQueueLit(ul, _lastQueue.cur, _lastQueue.items, {
+          kind: _lastQueue.kind, emptyTip: _lastQueue.emptyTip, viewId: _lastQueue.viewId,
+        });
+      } catch (e) { console.error('[live] lit ready 重画队列失败', e); }
     });
 
     // ------------------------------------------------------------------ 点歌 / 检索
@@ -510,7 +694,7 @@
       const r = await api({ action: 'togglePlay' });
       const d = (r && r.result) || {};
       if (d.did === 'nothing_to_play') {
-        log('info', '还没有在播的歌 —— 先在「点歌」里点一首，或到「已收录曲目」页点「播放全部」开始');
+        log('info', '「已收录曲目」里还没有可播放的歌 —— 先收藏或导入曲目后再点播放');
       }
     });
     on('btnSkip', 'click', () => api({ action: 'skip', uname: '控制台' }));
@@ -548,19 +732,19 @@
       const p = $('livePill'); const b = $('btnToggleLive');
       if (p) { p.textContent = isOn ? '直播中' : '未直播'; p.className = 'pill ' + (isOn ? 'ok' : 'off'); }
       if (b) b.textContent = isOn ? '结束直播' : '开始直播';
-      // 直播中：闲时播放由「歌单 → 直播闲时播放」的设置接管 → 屏蔽"单独播放整份已收录"，
-      // 手动点某一首 / 歌单仍可播（不影响闲时目标）。
+      // 直播中（2026-12-27 起）：手动播放已收录 / 歌单 = 按点歌加入待播放列表
+      // （单曲=只加该首；播放全部=按顺序全部加入；歌单=整张按顺序加入），播完回闲时歌单。
       const pb = $('btnPlaySaved');
       if (pb) {
-        pb.disabled = isOn;
+        pb.disabled = false;
         pb.title = isOn
-          ? '直播中：进入闲时后按「歌单 → 直播闲时播放」的设置自动接着放，不能单独播放'
+          ? '直播中：把手动播放的曲目按点歌加入待播放列表（单曲=只加这首；全部=按顺序全部加入），播完回闲时歌单'
           : '未直播：直接播放全部已收录曲目';
       }
       const hint = $('playSavedHint');
       if (hint) {
         hint.textContent = isOn
-          ? '直播中：闲时播放按「歌单 → 直播闲时播放」的设置自动接着放，不能单独播放'
+          ? '直播中：手动播放单曲 / 歌单 = 按点歌加入待播放列表，播完回闲时歌单'
           : '未直播时可直接播放全部已收录曲目';
       }
       const stat = $('liveStat');

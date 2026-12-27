@@ -293,9 +293,11 @@ class Engine extends EventEmitter {
     /**
      * 旧浏览器通道曾把网易云封面写成 `p1.music.126.net/<纯数字>/<同一串数字>.jpg`。
      * 那串数字是错误取到的占位图 ID，不能靠哈希反推；只能按歌曲 ID 走详情接口校正。
-     * 校正结果只缓存在内存（键为歌曲 ID），所有已收录 / 歌单视图共用。
+     * 校正结果落盘到 data/index/cover-fixes.json（键为歌曲 ID），所有已收录 / 歌单视图共用；
+     * 启动时先读缓存，只有缓存里没有的 ID 才请求详情接口。
      */
-    this._coverFixes = new Map();
+    this._coverFixFile = path.join(dataDir(), 'index', 'cover-fixes.json');
+    this._coverFixes = this._loadCoverFixes();
     /**
      * 酷狗通道（2026-11-12 加）。
      * 只做"免费曲可播"这一层：**没有登录态**，所以 VIP 曲会在取流时明确报
@@ -480,6 +482,19 @@ class Engine extends EventEmitter {
     this._idleSeq = null;
     this._idleIdx = -1;
     this._idleSeqSig = null;
+    /**
+     * 直播中闲时歌单实际播放过的歌曲栈（最后一项是当前曲）：
+     *   · 随机模式：每次现抽，从最近 avoidRecent 首里排除已播曲目（X 首内不重复）
+     *   · 顺序模式：从当前曲在歌单里的位置往后走，末尾回到开头
+     *   · 单曲循环：停在当前曲
+     * 待播卡片展示的仍是歌单原顺序的完整范围，不把这份内部栈当展示列表。
+     * 上一首按栈回退，随机/顺序下都能确定地回到刚才那首。
+     */
+    this._idleDrawn = [];
+    /** 直播闲时当前曲被移出列表后，下一首应从它原来的后一位接上 */
+    this._idleAfterRemovalKey = null;
+    /** 刚从直播闲时切到非直播后，不再让旧闲时池继续顶替已收录手动播放 */
+    this._suppressIdle = false;
     this._idlePoolCache = null;
     /**
      * 手动播放（playSaved / playPlaylist）自己的序列状态，与闲时序列彻底解耦：
@@ -488,7 +503,30 @@ class Engine extends EventEmitter {
     this._playSeq = null;
     this._playIdx = -1;
     this._playSeqSig = null;
+    /** 待播列表里右键移出曲目时，先记住移出前的手动游标，供下一首锚定到原位置的后一首 */
+    this._manualRemovedCursor = null;
     this._manualSource = null;
+    /**
+     * 本次手动播放会话里从「当前待播放列表」临时移出的曲目（dedupeKey）。
+     * 只影响本会话的待播/选曲，不改写 savedPlaylist 或用户歌单。
+     */
+    this._manualHidden = new Set();
+    /** 本次闲时歌单会话里从待播放列表临时移出的曲目（dedupeKey）。 */
+    this._idleHidden = new Set();
+    /**
+     * 直播闲时切非直播且当前曲不在已收录范围时：
+     * 先让当前这首播完，下一次进入手动序列时从已收录曲目里随机抽一首作为入口。
+     */
+    this._pendingSavedEntry = false;
+    /**
+     * 被「点歌」抢占的本地播放现场（歌单 / 已收录 / 闲时序列），直播与未直播都记。
+     * 点歌队列播完后由 next() 消费：
+     *   · 未直播：回到点歌前的列表与位置（同一首、同一进度）
+     *   · 直播中：只把「闲时歌单」的现场接回去；点歌前若是手动歌单/已收录，
+     *     仍按原逻辑转到闲时歌单（不回到手动列表）
+     * 见 _suspendLocalPlayback / _resumeSuspended。
+     */
+    this._suspended = null;
     this._userPlaylistsRev = 0;
 
     // 播放状态（由播放器窗口回填）
@@ -552,7 +590,42 @@ class Engine extends EventEmitter {
   /**
    * 校正历史网易云封面的错误地址。详情接口通常百毫秒级返回；
    * 启动最多等待 2 秒，慢网/离线时先显示封面占位，结果回来后再补上并通知界面刷新。
+   * 已校正过的歌曲 ID 从本地缓存直接读取，不再重复请求详情接口。
    */
+  _loadCoverFixes() {
+    const fixes = new Map();
+    let raw;
+    try {
+      raw = fs.readFileSync(this._coverFixFile, 'utf8');
+    } catch (e) {
+      if (e && e.code !== 'ENOENT') this.log('[engine] 读取旧网易云封面缓存失败：' + ((e && e.message) || e));
+      return fixes;
+    }
+    try {
+      const data = JSON.parse(raw);
+      const obj = data && data.version === 1 && data.fixes && typeof data.fixes === 'object' ? data.fixes : {};
+      for (const [id, cover] of Object.entries(obj)) {
+        if (/^\d+$/.test(id) && typeof cover === 'string' && /^https?:\/\//i.test(cover)) fixes.set(id, cover);
+      }
+    } catch (e) {
+      this.log('[engine] 旧网易云封面缓存损坏，将重新校正：' + ((e && e.message) || e));
+    }
+    return fixes;
+  }
+
+  _saveCoverFixes() {
+    try {
+      fs.mkdirSync(path.dirname(this._coverFixFile), { recursive: true });
+      const tmp = `${this._coverFixFile}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify({ version: 1, fixes: Object.fromEntries(this._coverFixes) }), 'utf8');
+      fs.renameSync(tmp, this._coverFixFile);
+      return true;
+    } catch (e) {
+      this.log('[engine] 写入旧网易云封面缓存失败（不影响本次校正）：' + ((e && e.message) || e));
+      return false;
+    }
+  }
+
   async repairLegacyNeteaseCovers() {
     const isLegacy = (track) => !!track && !!track.cover
       && /^https?:\/\/p[1-4]\.music\.126\.net\/(\d+)\/\1\.jpg(?:\?|$)/i.test(track.cover);
@@ -566,7 +639,10 @@ class Engine extends EventEmitter {
     collect(this.config.savedPlaylist);
     for (const pl of this.config.userPlaylists || []) collect(pl.songs);
     if (!ids.size) return 0;
-    const pending = this.netease.songDetail([...ids]).then((r) => {
+    // 已有缓存的旧曲目直接由 coverUrlFor 命中，不再占用详情接口和启动等待时间
+    const missing = [...ids].filter((id) => !this._coverFixes.has(id));
+    if (!missing.length) return 0;
+    const pending = this.netease.songDetail(missing).then((r) => {
       if (!r || !r.ok) {
         this.log('[engine] 旧网易云封面校正失败：' + ((r && r.msg) || '详情接口不可用'));
         return 0;
@@ -579,6 +655,7 @@ class Engine extends EventEmitter {
         }
       }
       if (fixed) {
+        this._saveCoverFixes();
         this.log(`[engine] 已按歌曲 ID 校正 ${fixed} 首旧网易云封面地址`);
         this.emit('change');
       }
@@ -1648,7 +1725,7 @@ class Engine extends EventEmitter {
    *
    * @returns {Promise<boolean>} 是否真的抢占了
    */
-  async _preemptForOrder() {
+  async _preemptForOrder(note = '') {
     if (!this.track || this.playingFromQueue) return false;
 
     // 先摘掉"正在放的那首"的重复项（整份排进队列会造出来），
@@ -1659,14 +1736,169 @@ class Engine extends EventEmitter {
     }
     if (!this.queue.items.length) return false;   // 队列里没有别人等着 → 不用折腾
 
+    // 先把点歌前的本地播放现场记下来（直播 / 未直播都记）：
+    //   · 未直播：点歌队列全部播完后原样接回（歌单 / 已收录曲目 / 闲时序列）
+    //   · 直播中：点歌队列播完后只接回「闲时歌单」的现场（同一首、同一进度）；
+    //     点歌前若在放手动歌单/已收录，仍按原逻辑转到闲时歌单，见 next()
+    this._suspendLocalPlayback();
+
     if (process.env.NEKOFM_TRACE === '1') {
       this.log(`[engine] 抢占：${this.track.name || this.track.title} → `
         + `${(this.queue.items[0] || {}).song && this.queue.items[0].song.name}`);
     }
-    this.notify('info', '有人点歌了，切到点歌队列');
+    this.notify('info', note || '有人点歌了，切到点歌队列');
     this.stats.skipped++;                          // 与手动切歌一致地记一次
     await this.next({ force: true });
     return true;
+  }
+
+  /**
+   * 记录「被点歌抢占前」的本地播放现场（直播 / 未直播都会调用）。
+   *
+   * 记三样东西：来源（歌单 / 已收录 / 闲时）、序列与游标（播到第几首）、
+   * 以及歌曲内的播放秒数（点歌结束后回到同一首的同一进度）。
+   * 现场只保存一份：连续点歌时后续点歌都在放队列，不会再次走到 _preemptForOrder。
+   * 直播中记下的手动歌单现场不会被接回（next() 会丢弃并走闲时歌单），只有闲时现场会被恢复。
+   */
+  _suspendLocalPlayback() {
+    if (!this.track || !this.playingIdle) return;
+    const position = Math.max(0, Number(this.playback && this.playback.position) || 0);
+    if (this._manualSource && Array.isArray(this._playSeq) && this._playSeq.length && this._playIdx >= 0) {
+      const cur = this._playSeq[this._playIdx];
+      if (!cur) return;
+      const src = { ...this._manualSource };
+      this._suspended = {
+        kind: 'manual',
+        src,
+        seq: this._playSeq.slice(),
+        idx: this._playIdx,
+        songKey: dedupeKeyOf(cur),
+        sig: this._playSeqSig || this._manualSig(src),
+        position,
+        pendingSavedEntry: !!this._pendingSavedEntry,
+      };
+      this.log(`[engine] 点歌前现场已记录：${this._manualLabel(src)} 第 ${this._playIdx + 1}/${this._playSeq.length} 首 @${Math.round(position)}s`);
+      return;
+    }
+    // 直播闲时：歌曲列表按原顺序展示，实际播放由模式决定；现场保存当前曲与已抽到的队列历史，
+    // 点歌结束后原曲原进度接回，随机窗口/顺序位置/上一首都还能按原样继续。
+    if (!this._manualSource && this.streaming && this.track) {
+      const cur = this.track;
+      const drawn = Array.isArray(this._idleDrawn) ? this._idleDrawn.slice() : [];
+      if (!drawn.length || dedupeKeyOf(drawn[drawn.length - 1]) !== dedupeKeyOf(cur)) drawn.push(cur);
+      this._suspended = {
+        kind: 'idle',
+        live: true,
+        song: cur,
+        drawn,
+        songKey: dedupeKeyOf(cur),
+        sig: this._idleSig(),
+        position,
+      };
+      this.log(`[engine] 点歌前现场已记录：闲时歌单《${cur.name || cur.title || '未知'}》 @${Math.round(position)}s`);
+      return;
+    }
+    if (!this._manualSource && Array.isArray(this._idleSeq) && this._idleSeq.length && this._idleIdx >= 0) {
+      const cur = this._idleSeq[this._idleIdx];
+      if (!cur) return;
+      this._suspended = {
+        kind: 'idle',
+        idx: this._idleIdx,
+        songKey: dedupeKeyOf(cur),
+        sig: this._idleSeqSig || this._idleSig(),
+        position,
+      };
+      this.log(`[engine] 点歌前现场已记录：闲时歌单 第 ${this._idleIdx + 1}/${this._idleSeq.length} 首 @${Math.round(position)}s`);
+    }
+  }
+
+  /**
+   * 把 _suspended 的现场恢复成"下一首"（点歌队列已空时由 next() 调用；
+   * 直播中只会传入 kind='idle' 的闲时现场）。
+   * 返回带 resumeAt 的待播项；来源已不可用 / 目标曲已被删时返回 null（由调用方按原流程继续）。
+   */
+  async _resumeSuspended(sus) {
+    if (!sus) return null;
+    if (sus.kind === 'manual') {
+      const src = sus.src;
+      if (!src) return null;
+      if (sus.pendingSavedEntry) {
+        const cur = Array.isArray(sus.seq) ? sus.seq[Number(sus.idx) || 0] : null;
+        if (!cur) return null;
+        this._manualSource = { ...src };
+        this._playSeq = [cur];
+        this._playIdx = 0;
+        this._playSeqSig = this._manualSig(src);
+        this._pendingSavedEntry = true;
+        const item = this._manualItem(cur, this._manualSource);
+        item.resumeAt = sus.position || 0;
+        return item;
+      }
+      const poolNow = this._manualPool(src);
+      if (!poolNow.length) return null;
+      const sigNow = this._manualSig(src);
+      const playable = poolNow.filter((s) => s && !this.blacklist.check(s).blocked);
+      if (!playable.length) return null;
+      let seq;
+      let idx;
+      if (this.playMode === 'shuffle') {
+        const song = sus.songKey ? playable.find((s) => dedupeKeyOf(s) === sus.songKey) : null;
+        if (!song) return null;
+        seq = [song];
+        idx = 0;
+      } else {
+        const same = sigNow === sus.sig && Array.isArray(sus.seq) && sus.seq.length;
+        seq = same ? sus.seq.slice() : playable.slice();
+        seq = seq.filter((s) => s && !this.blacklist.check(s).blocked);
+        if (!seq.length) return null;
+        idx = -1;
+        const oldIdx = Number(sus.idx);
+        if (same && Number.isInteger(oldIdx) && seq[oldIdx] && sus.songKey && dedupeKeyOf(seq[oldIdx]) === sus.songKey) {
+          idx = oldIdx;
+        } else if (sus.songKey) {
+          idx = seq.findIndex((s) => dedupeKeyOf(s) === sus.songKey);
+        }
+        if (idx < 0) idx = Math.max(0, Math.min(Number(sus.idx) || 0, seq.length - 1));
+      }
+      this._manualSource = { ...src };
+      this._playSeq = seq;
+      this._playSeqSig = sigNow;
+      this._playIdx = idx;
+      const item = this._manualItem(seq[idx], this._manualSource);
+      item.resumeAt = sus.position || 0;
+      return item;
+    }
+    if (sus.kind === 'idle') {
+      if (!this._idleConfig().enabled) return null;
+      const sigNow = this._idleSig();
+      if (sus.live) {
+        if (!sus.song || this.blacklist.check(sus.song).blocked) return null;
+        const drawn = Array.isArray(sus.drawn) && sus.drawn.length ? sus.drawn.slice() : [sus.song];
+        if (dedupeKeyOf(drawn[drawn.length - 1]) !== dedupeKeyOf(sus.song)) drawn.push(sus.song);
+        this._idleDrawn = drawn.slice(-500);
+        this._idleSeq = null;
+        this._idleIdx = -1;
+        this._idleSeqSig = sigNow;
+        const item = this._idleItem(sus.song);
+        item.resumeAt = sus.position || 0;
+        return item;
+      }
+      // 点歌期间改过播放模式/闲时配置/曲池，或 setPlayMode 清掉了序列 → 按当前设置重建序列，
+      // 仍按去重键找回被打断的那首并继承进度（不能直接放弃，否则会从头放别的歌）。
+      if (sigNow !== sus.sig || !Array.isArray(this._idleSeq) || !this._idleSeq.length) {
+        this._idleSeq = await this._idleSequence();
+        this._idleSeqSig = sigNow;
+        this._idleIdx = -1;
+      }
+      if (!Array.isArray(this._idleSeq) || !this._idleSeq.length) return null;
+      let idx = sus.songKey ? this._idleSeq.findIndex((s) => dedupeKeyOf(s) === sus.songKey) : -1;
+      if (idx < 0) idx = Math.max(0, Math.min(Number(sus.idx) || 0, this._idleSeq.length - 1));
+      this._idleIdx = idx;
+      const item = this._idleItem(this._idleSeq[idx]);
+      item.resumeAt = sus.position || 0;
+      return item;
+    }
+    return null;
   }
 
   // ================================================================ 演练模式
@@ -2002,16 +2234,21 @@ class Engine extends EventEmitter {
 
   // ================================================================ 播放流转
   /**
-   * 下一首。行为由播放模式决定：
+   * 下一首。行为由播放模式决定（点歌队列 / 本地歌单 / 闲时歌单一视同仁）：
    *   order      队列 FIFO，空了就停（除非闲时歌单接着顶上）
    *   repeat-all 队列空了把历史重新排一遍，循环往复
    *   repeat-one 一直重播当前这首（用户显式切歌时传 force=true 才会真的换）
-   *   shuffle    从队列里随机抽一首
+   *   shuffle    从待播里随机抽一首；放完即移出（不再补抽）
    * 队列真的空了时会尝试**闲时歌单**顶上（如果开了）。
    */
   async next({ force = false } = {}) {
     // 切歌了 → 之前那轮"下一首预载"的计时器没意义了（结果会按 _loadSeq 丢掉）
     clearTimeout(this._preloadTimer);
+    /**
+     * 旧的「点歌前现场」只对仍然在播的现场有效：track 已被清空（停止/外部复位）
+     * 后再 next，绝不该把很久以前记下的歌单接回来。
+     */
+    if (!this.track) this._suspended = null;
     /**
      * **快照"即将被切走的这首是不是闲时/已保存歌单"**（2026-09-26 修）。
      *
@@ -2022,25 +2259,23 @@ class Engine extends EventEmitter {
      */
     const wasIdle = this.playingIdle;
     // ---------------------------------------------------------------
-    // 播放语义（按使用习惯定的，别混）：
-    //   · **当前播放列表（点歌队列）永远是顺序播放** —— 点歌与"打开本地文件"
-    //     一视同仁排队，播完就从列表移除、进"已播放"，手动切歌也算播完。
-    //     队列不参与随机/循环。
-    //   · **只要播的不是点歌队列里的歌，模式就生效** —— 闲时歌单、已保存歌单
-    //     都属于这一类（顺序 / 单曲循环 / 随机 / 循环列表都能用）。
-    //     判据是 this.playingIdle，见下方赋值处。
+    // 播放语义（2026-12-27 按用户要求统一）：点歌队列同样服从播放模式 ——
+    //   · 顺序：顺着待播列表一首首放；播完哪首就从待播移除、记进「已播放」
+    //   · 随机：每一首从剩余待播里随机抽；放完即移出，不重复抽已放过的
+    //   · 单曲循环：停在当前这首反复重播，待播列表原样不动；显式切歌(force)才换
+    //   · 列表循环：队列清空后仍按原逻辑回填历史循环（若有点歌前现场/闲时歌单会先接回）
     // ---------------------------------------------------------------
     const idleMode = this.playMode;
 
-    // 单曲循环：只在"播的不是点歌队列"时生效
-    if (idleMode === 'repeat-one' && this.playingIdle && this.track && !force) {
+    // 单曲循环：本地歌单（playingIdle）与点歌队列（playingFromQueue）都生效
+    if (idleMode === 'repeat-one' && !this._pendingSavedEntry && (this.playingIdle || this.playingFromQueue) && this.track && !force) {
       this.stats.played++;
       await this.load(this.track, this.trackMeta || {});
       return { song: this.track, repeat: true };
     }
 
-    // ---- 取队列下一首（恒定顺序）
-    let item = this.queue.next();
+    // ---- 取队列下一首（顺序取队首；随机抽一首）
+    let item = this.queue.next(idleMode);
     /** 这首歌是不是"从点歌队列里取出来播的"（闲时顶上 / 列表循环回填另算，见下） */
     let fromQueue = !!item;
     // 点歌队列有货 → 手动歌单序列让位（之后队列空了由闲时接管）
@@ -2048,8 +2283,32 @@ class Engine extends EventEmitter {
 
     // ---- 队列空了：先看闲时歌单，再看列表循环，最后才是停
     if (!item) {
+      /**
+       * 点歌队列刚播完（队列里没有任何待播项了）→ 处理点歌前记下的现场：
+       *   · 未直播：回到点歌前的本地列表（歌单 / 已收录 / 闲时序列）被打断的那首，继承进度
+       *   · 直播中：只接回「闲时歌单」被打断的那首（同一首、同一进度），
+       *     不回到手动歌单/已收录；点歌前若在放手动列表，丢弃现场交给下面的闲时歌单分支
+       * 现场只消费一次；恢复失败（歌单被删/清空等）就按原流程继续。
+       */
+      if (this._suspended) {
+        const sus = this._suspended;
+        this._suspended = null;
+        if (!this.streaming || sus.kind === 'idle') {
+          const resumed = await this._resumeSuspended(sus);
+          if (resumed) {
+            item = resumed;
+            this.playingIdle = true;
+            const backLabel = sus.kind === 'manual' ? this._manualLabel(this._manualSource) : '闲时歌单';
+            this.notify('info', `点歌队列已播完，回到${backLabel}继续播放《${resumed.song.name || resumed.song.title}》`);
+          } else {
+            this.log('[engine] 点歌前的本地列表现场已失效或不完整，按原流程继续');
+          }
+        } else {
+          this.log('[engine] 点歌队列播完：直播中 → 转到闲时歌单（不回到点歌前的手动歌单/已收录列表）');
+        }
+      }
       // 手动播放（已保存/用户歌单）进行中 → 先沿手动序列走，不被闲时配置干扰
-      if (this._manualSource) {
+      if (!item && this._manualSource) {
         const manualItem = await this._nextManualTrack();
         if (manualItem) {
           item = manualItem;
@@ -2057,7 +2316,7 @@ class Engine extends EventEmitter {
         }
       }
       let idleItem = null;
-      if (!item) idleItem = await this._nextIdleTrack();
+      if (!item && !this._suppressIdle) idleItem = await this._nextIdleTrack();
       if (!item && idleItem) {
         item = idleItem;
         this.playingIdle = true;
@@ -2079,22 +2338,7 @@ class Engine extends EventEmitter {
     }
 
     if (!item) {
-      // 关键：递增载入序号，作废仍在飞行中的 load()，避免它晚到后把状态写回来
-      this._loadSeq++;
-      if (process.env.NEKOFM_TRACE === '1') this.log(`[engine] next: 队列空，作废在途载入 → seq=${this._loadSeq}`);
-      this._rememberHistory(wasIdle);
-      this.track = null;
-      this.trackMeta = null;
-      this.streamUrl = '';
-      this.lyricTimeline = { meta: {}, lines: [] };
-      this.lyricRev++;
-      this.playingIdle = false;
-      this.playingFromQueue = false;
-      this.playingOrdered = false;
-      this._clearManualSource();
-      this.playback = { ...this.playback, status: 'idle', position: 0, duration: 0, error: '' };
-      this.emit('player', { action: 'stop' });
-      this.emit('change');
+      this._stopPlaybackAsFinished(wasIdle);
       return null;
     }
 
@@ -2115,13 +2359,43 @@ class Engine extends EventEmitter {
      */
     this.playingFromQueue = fromQueue;
     this.playingOrdered = fromQueue && isOrderedItem(item);
+    // 恢复现场的那一项带 resumeAt（歌曲内秒数）→ 回到被打断时同一首的同一进度
+    const resumeAt = Math.max(0, Number(item.resumeAt) || 0);
     await this.load(item.song, {
       requester: item.uid
         ? { uid: item.uid, uname: item.uname }
         : { uid: 'idle', uname: this.playingIdle ? '闲时歌单' : '' },
       requestedAt: item.requestedAt || Date.now(),
+      ...(resumeAt > 0 ? { resumeAt } : {}),
     });
     return item;
+  }
+
+  /**
+   * 把「列表里的曲目已经全部放完（或全被手动移出）」统一收尾成无播放任务：
+   * 作废在途载入、记下刚播完/刚被中止的当前曲、清空曲目与来源标记，并通知播放器停播。
+   */
+  _stopPlaybackAsFinished(wasIdle = this.playingIdle) {
+    // 关键：递增载入序号，作废仍在飞行中的 load()，避免它晚到后把状态写回来
+    this._loadSeq++;
+    if (process.env.NEKOFM_TRACE === '1') this.log(`[engine] 列表已空，作废在途载入 → seq=${this._loadSeq}`);
+    this._rememberHistory(wasIdle);
+    this.track = null;
+    this.trackMeta = null;
+    this.streamUrl = '';
+    this.lyricTimeline = { meta: {}, lines: [] };
+    this.lyricRev++;
+    this.playingIdle = false;
+    this.playingFromQueue = false;
+    this.playingOrdered = false;
+    this._clearManualSource();
+    this._idleHidden = new Set();
+    this._idleDrawn = [];
+    this._idleAfterRemovalKey = null;
+    this._suspended = null;
+    this.playback = { ...this.playback, status: 'idle', position: 0, duration: 0, error: '' };
+    this.emit('player', { action: 'stop' });
+    this.emit('change');
   }
 
   /**
@@ -2180,6 +2454,8 @@ class Engine extends EventEmitter {
 
   /** 上一首：从历史里回退（顺手把当前这首塞回队列最前，便于再切回来） */
   async prev() {
+    // 空场（没有在播曲目、也没有任何待播任务）：没有可退的对象，什么都不做（界面按钮同步禁用）
+    if (this._isVacant()) return null;
     /**
      * 分支顺序（2026-09-27 定）：
      *   1. **有"被手动切歌顶掉"的记录** → 一定走历史。手动切走之后，「上一首」
@@ -2196,6 +2472,26 @@ class Engine extends EventEmitter {
       const song = this._playSeq[this._playIdx];
       const back = song ? this._manualItem(song, this._manualSource) : null;
       if (back) {
+        this.stats.played++;
+        this.playingFromQueue = false;
+        this.playingOrdered = false;
+        await this.load(back.song, { requester: { uid: 'idle', uname: back.uname }, requestedAt: Date.now() });
+        this.emit('change');
+        return back.song;
+      }
+    }
+    // 直播闲时：按实际播放栈回退（随机抽过/顺序走过的那首），不碰展示用的歌单顺序
+    if (!preferHistory && this.playingIdle && !this._manualSource && this.streaming && this.track
+      && Array.isArray(this._idleDrawn) && this._idleDrawn.length) {
+      const poolKeys = new Set(this._idlePoolTracksNow().map((s) => dedupeKeyOf(s)));
+      const curKey = dedupeKeyOf(this.track);
+      // 已被移出/拉黑的历史曲不得被“上一首”复活（当前曲本身允许留在栈顶，下面 pop 掉）
+      const stack = this._idleDrawn.filter((s) => s && (dedupeKeyOf(s) === curKey || poolKeys.has(dedupeKeyOf(s))));
+      this._idleDrawn = stack;
+      if (stack.length && dedupeKeyOf(stack[stack.length - 1]) === curKey) stack.pop();
+      const prevSong = stack.length ? stack[stack.length - 1] : null;
+      if (prevSong) {
+        const back = this._idleItem(prevSong);
         this.stats.played++;
         this.playingFromQueue = false;
         this.playingOrdered = false;
@@ -2261,16 +2557,21 @@ class Engine extends EventEmitter {
   setPlayMode(mode) {
     const allowed = ['order', 'repeat-all', 'repeat-one', 'shuffle'];
     if (!allowed.includes(mode)) return { ok: false, msg: '模式必须是 ' + allowed.join(' / ') };
+    const modeChanged = this.playMode !== mode;
     this.playMode = mode;
     // 换了模式就重建闲时序列：随机↔顺序 必须重排，"上一首"才有确定的落点
     this._idleSeq = null;
     this._idleIdx = -1;
     this._idleSeqSig = null;
     this._idlePoolCache = null;
+    // 直播闲时换模式：清空抽歌窗口/播放栈，但正在放的这首仍需作为起点（顺序的下一首从它往后找）
+    this._idleDrawn = (this.streaming && this.track && this.playingIdle && !this._manualSource) ? [this.track] : [];
+    this._idleAfterRemovalKey = null;
     // 手动序列同样按新播放模式重建（保留 _manualSource，下一首继续当前手动来源）
     this._playSeq = null;
     this._playIdx = -1;
     this._playSeqSig = null;
+    this._manualRemovedCursor = null;
     if (this.config.playback) this.config.playback.mode = mode;
     const label = { order: '顺序播放', 'repeat-all': '列表循环', 'repeat-one': '单曲循环', shuffle: '随机播放' }[mode];
     this.notify('info', `播放模式：${label}`);
@@ -2298,14 +2599,15 @@ class Engine extends EventEmitter {
    * 不管歌来自网易云歌单、本地曲库还是收藏，都先"加入已保存"，
    * 再由这一个列表统一充当闲时歌单（所以这里不再按 source 分支）。
    */
-  async _idlePoolTracks() {
+  _idlePoolTracksNow() {
     const cfg = this._idleConfig();
+    let pool;
     if (this._idleScope() === 'playlists') {
       // 按 playlistIds 顺序收集各歌单快照，按 dedupeKey 首次出现去重；
       // 不存在的歌单直接跳过，全部为空就返回 []（绝不 fallback 到已收录）。
       const ids = Array.isArray(cfg.playlistIds) ? cfg.playlistIds : [];
       const seen = new Set();
-      const pool = [];
+      pool = [];
       for (const id of ids) {
         const pl = this._userPlaylistById(id);
         if (!pl || !Array.isArray(pl.songs)) continue;
@@ -2320,10 +2622,20 @@ class Engine extends EventEmitter {
         }
       }
       // 池本身也过滤黑名单（_buildSequence 仍会再挡一次，双保险；调用方拿池时不会看到禁歌）
-      return pool.filter((s) => s && !this.blacklist.check(s).blocked);
+      pool = pool.filter((s) => s && !this.blacklist.check(s).blocked);
+    } else {
+      pool = (this.config.savedPlaylist || []).map((it) => it && it.song)
+        .filter((s) => s && !this.blacklist.check(s).blocked);
     }
-    return (this.config.savedPlaylist || []).map((it) => it && it.song)
-      .filter((s) => s && !this.blacklist.check(s).blocked);
+    const hidden = this._idleHidden;
+    if (!hidden || !hidden.size) return pool;
+    return pool.filter((song) => {
+      try { return !hidden.has(dedupeKeyOf(song)); } catch (_) { return true; }
+    });
+  }
+
+  async _idlePoolTracks() {
+    return this._idlePoolTracksNow();
   }
 
   /** 早期按音源分支的实现，保留备查/将来扩展；闲时歌单不再走这里 */
@@ -2411,6 +2723,7 @@ class Engine extends EventEmitter {
         saved.map((it) => [it && it.uid, it && it.uname, this._songFingerprint(it && it.song)]),
       )));
     }
+    parts.push(`hidden:${Array.from(this._idleHidden || []).sort().join('\u0001')}`);
     return parts.join('|');
   }
 
@@ -2506,10 +2819,18 @@ class Engine extends EventEmitter {
 
   _manualPool(src = this._manualSource) {
     if (!src) return [];
-    if (src.kind === 'saved') return (this.config.savedPlaylist || []).map((it) => it && it.song).filter(Boolean);
-    const pl = this._userPlaylistById(src.id);
-    if (!pl || !Array.isArray(pl.songs)) return [];
-    return pl.songs.map((e) => e && e.song).filter(Boolean);
+    let songs;
+    if (src.kind === 'saved') {
+      songs = (this.config.savedPlaylist || []).map((it) => it && it.song).filter(Boolean);
+    } else {
+      const pl = this._userPlaylistById(src.id);
+      songs = (pl && Array.isArray(pl.songs)) ? pl.songs.map((e) => e && e.song).filter(Boolean) : [];
+    }
+    const hidden = this._manualHidden;
+    if (!hidden || !hidden.size) return songs;
+    return songs.filter((song) => {
+      try { return !hidden.has(dedupeKeyOf(song)); } catch (_) { return true; }
+    });
   }
 
   _manualSig(src = this._manualSource) {
@@ -2530,7 +2851,8 @@ class Engine extends EventEmitter {
         ))}`
         : `playlist-missing:${src.id}`;
     }
-    return `${src.kind}|${src.id || ''}|${content}|${bl.enabled}|${bl.rules.length}|${this.playMode}|${cfg.avoidRecent || 0}`;
+    const hiddenSig = Array.from(this._manualHidden || []).sort().join('\u0001');
+    return `${src.kind}|${src.id || ''}|${content}|${bl.enabled}|${bl.rules.length}|${this.playMode}|${cfg.avoidRecent || 0}|h:${this._shortHash(hiddenSig)}`;
   }
 
   _manualItem(song, src = this._manualSource) {
@@ -2541,31 +2863,117 @@ class Engine extends EventEmitter {
 
   _clearManualSource() {
     this._manualSource = null;
+    this._manualHidden = new Set();
     this._playSeq = null;
     this._playIdx = -1;
     this._playSeqSig = null;
+    this._manualRemovedCursor = null;
+    this._pendingSavedEntry = false;
   }
 
-  /** 手动序列的下一首（含单曲循环 / 一轮放完重开）；池空返回 null */
+  /**
+   * 手动序列的下一首（含单曲循环 / 一轮放完重开）；池空返回 null。
+   */
   async _nextManualTrack() {
     const src = this._manualSource;
     if (!src) return null;
     const pool = this._manualPool(src);
     const sig = this._manualSig(src);
     const cfg = this._idleConfig();
-    if (this._playSeqSig !== sig) { this._playSeq = null; this._playIdx = -1; }
-    if (!this._playSeq || !this._playSeq.length) {
-      this._playSeq = this._buildSequence(pool, cfg.avoidRecent);
+    // 直播闲时切非直播时，当前这首不在已收录范围：它播完后先随机抽一首已收录曲目作为入口，
+    // 之后恢复普通的非直播手动序列逻辑（仍然服从当前播放模式）。
+    if (this._pendingSavedEntry) {
+      this._pendingSavedEntry = false;
+      const playable = pool.filter((s) => s && !this.blacklist.check(s).blocked);
+      if (!playable.length) return null;
+      const pick = playable[Math.floor(Math.random() * playable.length)];
+      const pickKey = dedupeKeyOf(pick);
+      const seq = this._buildSequence(pool, cfg.avoidRecent);
+      let idx = seq.findIndex((s) => dedupeKeyOf(s) === pickKey);
+      if (idx < 0) {
+        // 极端情况下重建序列把所有可播项都过滤掉了
+        const fallback = this._buildSequence(playable, cfg.avoidRecent);
+        if (!fallback.length) return null;
+        this._playSeq = fallback;
+        this._playSeqSig = sig;
+        this._playIdx = fallback.findIndex((s) => dedupeKeyOf(s) === pickKey);
+        if (this._playIdx < 0) this._playIdx = 0;
+        return this._manualItem(this._playSeq[this._playIdx], src);
+      }
+      this._playSeq = seq;
       this._playSeqSig = sig;
-      this._playIdx = -1;
-      if (!this._playSeq.length) return null;
+      this._playIdx = idx;
+      return this._manualItem(seq[idx], src);
     }
-    if (this.playMode === 'repeat-one' && this._playIdx >= 0) {
+    const cur = this.track || null;
+    const curKey = cur ? dedupeKeyOf(cur) : null;
+    const playable = pool.filter((s) => s && !this.blacklist.check(s).blocked);
+    if (!playable.length) return null;
+    const mode = this.playMode;
+
+    // 随机模式：不预排固定序列，每次都从可播池里现抽；_playSeq 只记实际走过的顺序供「上一首」回退。
+    if (mode === 'shuffle') {
+      if (this._playSeqSig !== sig || !Array.isArray(this._playSeq) || !this._playSeq.length) {
+        const curSong = curKey ? playable.find((s) => dedupeKeyOf(s) === curKey) : null;
+        this._playSeq = curSong ? [curSong] : [];
+        this._playIdx = this._playSeq.length - 1;
+        this._playSeqSig = sig;
+      }
+      this._manualRemovedCursor = null;
+      const avoid = Math.max(0, Number(cfg.avoidRecent) || 0);
+      const recent = new Set();
+      if (avoid > 0) {
+        // 当前曲要算在“最近 N 首”里：先前记录取 N-1 首，再补上当前曲
+        const prevCount = Math.max(0, avoid - 1);
+        for (const h of (prevCount > 0 ? this.recentPlayed.slice(-prevCount) : [])) {
+          if (h && h.song) {
+            try { recent.add(dedupeKeyOf(h.song)); } catch (_) { /* 忽略坏条目 */ }
+          }
+        }
+      }
+      if (playable.length > 1 && curKey) recent.add(curKey);
+      let cand = playable.filter((s) => !recent.has(dedupeKeyOf(s)));
+      if (!cand.length) cand = playable.filter((s) => !curKey || dedupeKeyOf(s) !== curKey);
+      if (!cand.length) cand = playable;
+      const song = cand[Math.floor(Math.random() * cand.length)] || null;
+      if (!song) return null;
+      this._playSeq = this._playSeq.slice(0, Math.max(0, this._playIdx + 1));
+      this._playSeq.push(song);
+      this._playIdx = this._playSeq.length - 1;
+      return this._manualItem(song, src);
+    }
+
+    // 顺序 / 列表循环 / 单曲循环：始终按源列表（与待播放列表展示一致）的顺序走，不让 avoidRecent 重排。
+    if (this._playSeqSig !== sig || !Array.isArray(this._playSeq) || !this._playSeq.length) {
+      // 列表变了（移出/拉黑/增删）或模式切到顺序类：当前曲还在新列表里就锚定到它，
+      // 下一次 ++ 接它后面的那首；当前曲被移出则沿旧顺序找后面第一首仍存活的曲。
+      const carry = this._manualRemovedCursor;
+      this._manualRemovedCursor = null;
+      const oldSeq = this._playSeq || (carry && carry.seq) || null;
+      const oldIdx = this._playSeq ? this._playIdx : (carry ? carry.idx : this._playIdx);
+      const oldCurKey = oldSeq && oldSeq[oldIdx] ? dedupeKeyOf(oldSeq[oldIdx]) : curKey;
+      const nextSeq = playable.slice();
+      let anchor = curKey ? nextSeq.findIndex((s) => dedupeKeyOf(s) === curKey) : -1;
+      if (anchor < 0 && oldSeq && oldSeq.length && oldIdx >= 0) {
+        for (let i = oldIdx + 1; i < oldSeq.length; i++) {
+          const k = dedupeKeyOf(oldSeq[i]);
+          // 旧游标那首如果还在旧序列里，说明要跳过的是它本身；否则说明被移出的就是它
+          if (oldCurKey && k === oldCurKey) continue;
+          const at = nextSeq.findIndex((s) => dedupeKeyOf(s) === k);
+          if (at >= 0) { anchor = at - 1; break; }
+        }
+      }
+      this._playSeq = nextSeq;
+      this._playSeqSig = sig;
+      this._playIdx = anchor;
+    }
+    if (mode === 'repeat-one' && this._playIdx >= 0
+      && curKey && this._playSeq[this._playIdx] && dedupeKeyOf(this._playSeq[this._playIdx]) === curKey) {
       return this._manualItem(this._playSeq[this._playIdx], src);
     }
     this._playIdx++;
     if (this._playIdx >= this._playSeq.length) {
-      this._playSeq = this._buildSequence(pool, cfg.avoidRecent);
+      this._playSeq = playable.slice();
       this._playSeqSig = sig;
       this._playIdx = 0;
       if (!this._playSeq.length) return null;
@@ -2574,24 +2982,115 @@ class Engine extends EventEmitter {
     return song ? this._manualItem(song, src) : null;
   }
 
-  /** 直播中点歌优先的公共判定（playSaved / playPlaylist 共用） */
+  /**
+   * 旧版「直播中点歌优先」的公共判定（playSaved / playPlaylist 共用）。
+   * 2026-12-27 起直播中的手动播放改为**加入点歌队列**（等同点歌），不再抢占/被拒，
+   * 因此这里恒放行；保留方法名是为了命令层与旧调用方的同步检查不报错。
+   */
   _manualPlaybackGuard() {
-    if (this.streaming && this.track && this.playingOrdered) {
-      return { ok: false, msg: '现在播的是观众点的歌（点歌优先），要自由选曲请等这首放完' };
-    }
     return null;
+  }
+
+  /**
+   * 直播中「手动播放」= 点歌：把所选曲目加入待播放（点歌）队列，不在队列外的曲目上直接切歌。
+   *   · 已收录曲目 + 明确指定某一行 → 只加入该首
+   *   · 已收录曲目「播放全部」→ 全部按已收录顺序加入
+   *   · 用户歌单 → 整张歌单全部按歌单顺序加入；若指定了起始行（行内 ▶），
+   *     从该行起循环补全（如 [A,B,C,D] 从 C 起 → C,D,A,B），仍是歌单顺序、不漏歌
+   * 已在待播 / 正在播的同曲不重复加入；黑名单逐首拦截（与 _enqueue 同一道闸门）。
+   * 加完后：没在播 → 立刻从队首开始；在播但不是队列里的歌 → 走 _preemptForOrder
+   * （记下本地现场；直播中队列播完只接回闲时歌单的现场，其余转闲时歌单）；
+   * 正在放队列里的歌 → 只排队不打断。入队后的顺序/随机/单曲循环由 next() 统一处理。
+   */
+  async _enqueueManualLive({ kind, id = '', from = 1, fromGiven = false } = {}) {
+    let pool;
+    let title;
+    let user;
+    if (kind === 'saved') {
+      pool = (this.config.savedPlaylist || []).map((it) => it && it.song).filter(Boolean);
+      if (!pool.length) return { ok: false, msg: '取不到可播放的曲目（可能全被黑名单过滤了）' };
+      title = '「已收录曲目」';
+      user = { uid: 'manual', uname: '控制台', isAnchor: true };
+    } else {
+      const pl = this._userPlaylistById(id);
+      if (!pl) return { ok: false, msg: '歌单不存在' };
+      const name = pl.name || '未命名歌单';
+      pool = this._manualPool({ kind: 'playlist', id: pl.id, name });
+      if (!pool.length) return { ok: false, msg: `歌单「${name}」是空的，先添加歌曲再播放` };
+      title = `歌单「${name}」`;
+      user = { uid: 'manual', uname: `歌单《${name}》`, isAnchor: true };
+    }
+    const start = Math.max(0, Math.min((Number(from) || 1) - 1, pool.length - 1));
+    let picks;
+    if (kind === 'saved') picks = fromGiven ? [pool[start]] : pool.slice();
+    else picks = fromGiven ? pool.slice(start).concat(pool.slice(0, start)) : pool.slice();
+
+    const seen = new Set();
+    if (this.track) seen.add(dedupeKeyOf(this.track));
+    for (const it of this.queue.items) seen.add(it.key);
+    let queued = 0; let dup = 0; let blocked = 0; let lastPos = 0;
+    for (const song of picks) {
+      const key = dedupeKeyOf(song);
+      if (seen.has(key)) { dup++; continue; }
+      const verdict = this.blacklist.check(song);
+      if (verdict.blocked) {
+        blocked++; this.stats.rejected++; this.stats.blocked++;
+        this.notify('reject', `《${song.name || song.title}》不能播（${verdict.why}）`);
+        continue;
+      }
+      const r = this.queue.push(song, user, { force: true });
+      if (!r.ok) {
+        blocked++; this.stats.rejected++;
+        this.notify('warn', `《${song.name || song.title}》没能加入点歌列表（${r.msg}）`);
+        continue;
+      }
+      seen.add(key); queued++; lastPos = r.position || lastPos; this.stats.ordered++;
+    }
+    const skipped = dup + blocked;
+    if (!queued) {
+      const msg = blocked && !dup
+        ? `所选曲目都没有加入点歌列表（${blocked} 首不能播）`
+        : '所选曲目已经在待播放列表里（或正在播放），没有重复加入';
+      this.notify('warn', msg);
+      return { ok: false, reason: blocked && !dup ? 'blacklisted' : 'duplicate', msg, ...(kind === 'playlist' ? { id } : {}) };
+    }
+    this.emit('change');
+    if (kind === 'saved' && fromGiven && queued === 1) {
+      this.notify('ok', `已把《${picks[0].name || picks[0].title}》加入点歌列表（第 ${lastPos} 位）`);
+    } else {
+      this.notify('ok', `已把${title}的 ${queued} 首曲目按顺序加入点歌列表${skipped ? `（跳过 ${skipped} 首已存在/不能播的）` : ''}`);
+    }
+    if (!this.track) await this.next({ force: true });
+    else if (!this.playingFromQueue && !this.playingOrdered) await this._preemptForOrder('手动播放已加入点歌列表，切到点歌队列');
+    this.emit('change');
+    return { ok: true, queued, total: picks.length, skipped, ...(kind === 'playlist' ? { id } : {}) };
   }
 
   /**
    * 手动播放公共实现（最新一次赢）：from 是源歌单里的**行号**（1 起），
    * 先按行号取目标歌曲，再在按当前播放模式生成的序列里按 dedupeKey 定位。
    * 只读写手动序列状态，绝不触碰 config.idle / savedPlaylist。
+   *
+   * 2026-12-27 分状态：
+   *   · 非直播：手动播放已收录/歌单 = 直接打断当前内容、立刻播所选那首；不记点歌前现场，
+   *     之后队列播完了也不会"回到手动播放前"（沿用原有播放模式）。
+   *   · 直播中：等同点歌，见 _enqueueManualLive。
    */
-  async _playManual({ kind, id, from = 1 }) {
+  async _playManual({ kind, id, from = 1, fromGiven = false }, options = {}) {
     this._playSavedSeq = (this._playSavedSeq || 0) + 1;
     this._pausePending = false;
-    const paused = this._manualPlaybackGuard();
-    if (paused) return paused;
+    if (this.streaming) return this._enqueueManualLive({ kind, id, from, fromGiven });
+    // 非直播：操作者主动改播别的本地来源 = 直接切过去；之前记下的"点歌完回到哪"作废
+    this._suspended = null;
+    this._pendingSavedEntry = false;
+    this._idleDrawn = [];
+    this._idleAfterRemovalKey = null;
+    this._suppressIdle = false;
+    this._manualRemovedCursor = null;
+    if (!(options && options.keepHidden)) {
+      this._manualHidden = new Set();
+      this._idleHidden = new Set();
+    }
     let src;
     if (kind === 'saved') {
       src = { kind: 'saved', id: '', uname: '已收录曲目', title: '「已收录曲目」' };
@@ -2604,22 +3103,30 @@ class Engine extends EventEmitter {
     if (!pool.length) {
       return { ok: false, msg: kind === 'saved' ? '取不到可播放的曲目（可能全被黑名单过滤了）' : `歌单「${src.name}」是空的，先添加歌曲再播放` };
     }
-    const cfg = this._idleConfig();
-    const seq = this._buildSequence(pool, cfg.avoidRecent);
-    if (!seq.length) return { ok: false, msg: '取不到可播放的曲目（可能全被黑名单过滤了）' };
+    const playable = pool.filter((s) => s && !this.blacklist.check(s).blocked);
+    if (!playable.length) return { ok: false, msg: '取不到可播放的曲目（可能全被黑名单过滤了）' };
     const wantIdx = Math.max(1, Math.min(Number(from) || 1, pool.length));
     const wantSong = pool[wantIdx - 1];
     const wantKey = wantSong ? dedupeKeyOf(wantSong) : null;
-    let idx = wantKey ? seq.findIndex((s) => dedupeKeyOf(s) === wantKey) : -1;
-    if (idx < 0) {
-      idx = Math.max(0, Math.min(wantIdx - 1, seq.length - 1));
-      this.log(`[engine] play${kind === 'saved' ? 'Saved' : 'Playlist'}：第 ${wantIdx} 条不在可播序列里（可能被拉黑），退到第 ${idx + 1} 条`);
+    let pickIdx = wantKey ? playable.findIndex((s) => dedupeKeyOf(s) === wantKey) : -1;
+    if (pickIdx < 0) {
+      // 目标行不可播（被拉黑/缺失）：从原行起按源顺序找下一首可播的（末尾回绕）
+      for (let step = 0; step < pool.length; step++) {
+        const cand = pool[((wantIdx - 1) + step) % pool.length];
+        if (!cand) continue;
+        const key = dedupeKeyOf(cand);
+        const at = playable.findIndex((s) => dedupeKeyOf(s) === key);
+        if (at >= 0) { pickIdx = at; break; }
+      }
+      if (pickIdx < 0) return { ok: false, msg: '取不到可播放的曲目（可能全被黑名单过滤了）' };
+      this.log(`[engine] play${kind === 'saved' ? 'Saved' : 'Playlist'}：第 ${wantIdx} 条不可播，退到第 ${pickIdx + 1} 首可播曲目`);
     }
     this._manualSource = src;
-    this._playSeq = seq;
+    // 随机模式只记实际走过的一首（之后每次现抽）；顺序类模式按源列表完整顺序持有游标。
+    this._playSeq = this.playMode === 'shuffle' ? [playable[pickIdx]] : playable.slice();
     this._playSeqSig = this._manualSig(src);
-    this._playIdx = idx;
-    const item = this._manualItem(seq[idx], src);
+    this._playIdx = this.playMode === 'shuffle' ? 0 : pickIdx;
+    const item = this._manualItem(playable[pickIdx], src);
     this._rememberBeforeManualSwitch();
     this.playingIdle = true;
     this.playingFromQueue = false;
@@ -2632,15 +3139,16 @@ class Engine extends EventEmitter {
     const name = item.song.name || item.song.title;
     const liveName = kind === 'saved' ? '' : (((this._userPlaylistById(src.id) || {}).name) || src.name || '未命名歌单');
     const title = kind === 'saved' ? '「已收录曲目」' : `歌单「${liveName}」`;
-    this.notify('ok', `开始播放${title}（第 ${idx + 1}/${seq.length} 首：${name}）`);
+    this.notify('ok', `开始播放${title}（第 ${pickIdx + 1}/${playable.length} 首：${name}）`);
     this.emit('change');
-    return { ok: true, total: seq.length, from: idx + 1, playing: name, ...(kind === 'saved' ? {} : { id: src.id }) };
+    return { ok: true, total: playable.length, from: pickIdx + 1, playing: name, ...(kind === 'saved' ? {} : { id: src.id }) };
   }
 
   /** 游标 +1：下一首闲时曲目 */
   async _nextIdleTrack() {
     const cfg = this._idleConfig();
     if (!cfg.enabled) return null;
+    if (this.streaming) return this._nextLiveIdleTrack(cfg);
     // 序列是按"当时的曲池 + 当时的黑名单 + 当时的 idle 配置"建的；
     // 歌单内容/顺序/增删、idle.scope/playlistIds/黑名单任一变化都必须重建，
     // 否则会出现"刚拉黑的歌还在放 / 改了歌单下一首还是旧池"。
@@ -2650,6 +3158,13 @@ class Engine extends EventEmitter {
       this._idleSeq = await this._idleSequence();
       this._idleSeqSig = sig;
       this._idleIdx = -1;
+      // 仅“待播列表会话内移出”时按保存的锚点重建游标：顺序/列表循环接当前曲后一位，
+      // 单曲循环仍停在当前曲。普通歌单增删/重排保持既有行为（从新序列头开始）。
+      if (this._idleAfterRemovalKey) {
+        const at = this._idleSeq.findIndex((s) => s && dedupeKeyOf(s) === this._idleAfterRemovalKey);
+        if (at >= 0) this._idleIdx = at - 1;
+        this._idleAfterRemovalKey = null;
+      }
     }
     if (!this._idleSeq.length) return null;
 
@@ -2666,6 +3181,77 @@ class Engine extends EventEmitter {
     }
     const song = this._idleSeq[this._idleIdx];
     return song ? this._idleItem(song) : null;
+  }
+
+  /**
+   * 直播中的闲时选曲：不预生成固定播放序列。
+   *   · 随机：每次现抽；开启「近期不重复」时避开最近 N 首，候选不够才放宽到“只避开当前曲”
+   *   · 顺序 / 列表循环：按歌单原顺序从当前曲的下一首走，末尾回到开头
+   *   · 单曲循环：停在当前曲
+   * 展示用的待播列表始终是歌单原顺序完整范围，_idleDrawn 只作为上一首的回退栈。
+   */
+  async _nextLiveIdleTrack(cfg) {
+    const pool = await this._idlePoolTracks();
+    if (!pool.length) return null;
+    const cur = this.track || null;
+    const curKey = cur ? dedupeKeyOf(cur) : null;
+    const mode = this.playMode;
+
+    // 当前这首是不是正在播放的闲时曲（队列歌/手动歌单即使同曲也不算）
+    const curIsIdle = !!(cur && this.playingIdle && !this._manualSource && !this.playingFromQueue);
+
+    // 单曲循环：当前就是闲时池里的曲目时原地重播（不在闲时池里的手动曲不能当闲时循环）
+    if (mode === 'repeat-one' && cur && curKey && curIsIdle && pool.some((s) => dedupeKeyOf(s) === curKey)) {
+      return this._idleItem(cur);
+    }
+
+    const poolKeys = new Set(pool.map((s) => dedupeKeyOf(s)));
+    // 当前曲已不在池里（被移出/被拉黑）：别让它继续留在“上一首”栈里被复活
+    if (curKey && !poolKeys.has(curKey)) {
+      this._idleDrawn = this._idleDrawn.filter((s) => s && dedupeKeyOf(s) !== curKey);
+    }
+    // 记录当前曲为上一首的起点：只记池内曲目，且栈顶已经是它时不重复入栈
+    if (curIsIdle && cur && curKey && poolKeys.has(curKey)) {
+      const top = this._idleDrawn.length ? this._idleDrawn[this._idleDrawn.length - 1] : null;
+      if (!top || dedupeKeyOf(top) !== curKey) this._idleDrawn.push(cur);
+    }
+
+    let song = null;
+    if (mode === 'shuffle') {
+      const avoid = Math.max(0, Number(cfg.avoidRecent) || 0);
+      const recent = new Set();
+      if (avoid > 0) {
+        // 当前曲要算在“最近 N 首”里：先前记录取 N-1 首，再补上当前曲
+        const prevCount = curIsIdle ? Math.max(0, avoid - 1) : avoid;
+        for (const h of (prevCount > 0 ? this.recentPlayed.slice(-prevCount) : [])) {
+          if (h && h.song) {
+            try { recent.add(dedupeKeyOf(h.song)); } catch (_) { /* 忽略坏条目 */ }
+          }
+        }
+      }
+      // 池里不止一首时，至少别连续抽到同一首
+      if (pool.length > 1 && curKey) recent.add(curKey);
+      let cand = pool.filter((s) => !recent.has(dedupeKeyOf(s)));
+      if (!cand.length) cand = pool.filter((s) => !curKey || dedupeKeyOf(s) !== curKey);
+      if (!cand.length) cand = pool;
+      song = cand[Math.floor(Math.random() * cand.length)] || null;
+    } else {
+      // 顺序 / 列表循环（以及被强制切下一首的单曲循环）：沿歌单原顺序往后走
+      let idx = curKey ? pool.findIndex((s) => dedupeKeyOf(s) === curKey) : -1;
+      if (idx >= 0) {
+        song = pool[(idx + 1) % pool.length];
+      } else if (this._idleAfterRemovalKey) {
+        // 当前曲刚被移出列表：从它原来的下一首接上
+        const at = pool.findIndex((s) => dedupeKeyOf(s) === this._idleAfterRemovalKey);
+        song = at >= 0 ? pool[at] : pool[0];
+      } else {
+        song = pool[0];
+      }
+    }
+    this._idleAfterRemovalKey = null;
+    if (!song) return null;
+    this._idleDrawn.push(song);
+    return this._idleItem(song);
   }
 
   /**
@@ -2780,6 +3366,14 @@ class Engine extends EventEmitter {
     this._idleSeq = null;
     this._idleIdx = -1;
     this._idleSeqSig = null;
+    this._idleAfterRemovalKey = null;
+    this._idleHidden = new Set();
+    if (this.config.idle.enabled) {
+      this._suppressIdle = false;
+      this._idleDrawn = (this.streaming && this.track && this.playingIdle && !this._manualSource) ? [this.track] : [];
+    } else {
+      this._idleDrawn = [];
+    }
 
     const label = this._idleTargetLabel();
     if (this.config.idle.enabled) {
@@ -2853,6 +3447,12 @@ class Engine extends EventEmitter {
 
   setStreaming(on) {
     const want = !!on;
+    const wasStreaming = this.streaming;
+    const wasLiveIdle = wasStreaming && this.playingIdle && !this._manualSource && !!this.track && !this.playingFromQueue;
+    if (want !== wasStreaming) {
+      this._manualHidden = new Set();
+      this._idleHidden = new Set();
+    }
     // 注意：这里**不**提前返回。虽然"下播"已经不再写列表了，但状态切换本身
     // （streaming → false、闲时指向、通知）仍要照做，否则界面会与实际不一致。
 
@@ -2873,6 +3473,26 @@ class Engine extends EventEmitter {
        */
       const session = this.queue.items.length + (this.track ? 1 : 0);
       const total = (this.config.savedPlaylist || []).length;
+      if (wasLiveIdle) {
+        // 直播闲时 → 非直播：当前播放的闲时序列转为“已收录曲目”的手动播放继续。
+        //   · 当前曲还在已收录里：保持当前这首，下一首按原来的模式从已收录范围接着走
+        //   · 当前曲不在已收录里：先把这首顺着播完；下一次切歌时从已收录里随机抽一首作为入口
+        const savedSrc = { kind: 'saved', id: '', uname: '已收录曲目', title: '「已收录曲目」' };
+        const curKey = dedupeKeyOf(this.track);
+        const inSaved = (this.config.savedPlaylist || []).some((it) => {
+          const s = it && it.song;
+          return s && !this.blacklist.check(s).blocked && dedupeKeyOf(s) === curKey;
+        });
+        this._manualSource = savedSrc;
+        this._playSeq = null;
+        this._playIdx = -1;
+        this._playSeqSig = null;
+        this._manualRemovedCursor = null;
+        this._pendingSavedEntry = !inSaved;
+        this._idleDrawn = [];
+        this._idleAfterRemovalKey = null;
+        this._suppressIdle = true;
+      }
       this.streaming = false;
       /**
        * **停止检测弹幕**（用户要求：指令只在直播状态开启时生效）。
@@ -2887,6 +3507,13 @@ class Engine extends EventEmitter {
          : `已切到「未直播」：已收录曲目保持 ${total} 首不变` + (hadDanmaku ? '；已停止接收弹幕（点歌请用控制台）' : ''));
     } else {
       this.streaming = true;
+      this._suppressIdle = false;
+      this._idleAfterRemovalKey = null;
+      // 非直播的手动本地来源（已收录/用户歌单）在进入直播后不再有效：
+      // 直播中的“下一首”只能由点歌队列或闲时歌单接管，不能继续播旧的手动待播序列。
+      const hadManualSource = !!this._manualSource;
+      if (hadManualSource) this._clearManualSource();
+      this._idleDrawn = (this.track && this.playingIdle && !this._manualSource && !this.playingFromQueue) ? [this.track] : [];
       const saved = this.config.savedPlaylist || [];
       // 进入直播中：只打开 enabled；用户选的 scope/playlistIds 一律保留（旧对象无 scope → all_collected）。
       // 不再写旧字段 source:'saved'/playlistId:''。
@@ -2931,15 +3558,30 @@ class Engine extends EventEmitter {
          * 反过来 track 有值时不自动开播，正好也保护了"加载中/错误/暂停"这些正在处理
          * 某首歌的状态（load 一进来就设 track，所以载入中同样不会被抢）。
          */
-        if (!this.track) {
+        if (hadManualSource && this.track) {
+          const idlePool = this._idlePoolTracksNow();
+          const curKey = dedupeKeyOf(this.track);
+          if (idlePool.some((s) => dedupeKeyOf(s) === curKey)) {
+            // 当前曲本来就在闲时池里：把它当作闲时歌单当前曲继续，后续按模式从闲时池接续
+            this.playingIdle = true;
+            this._idleDrawn = [this.track];
+          } else {
+            // 手动播的歌不在闲时池里：立刻切到闲时歌单的第一首（按当前模式选曲）
+            this.log('[engine] 切到直播中：丢弃非直播手动来源，改播闲时歌单');
+            this.next({ force: true }).catch((e) => this.log('[engine] 切换直播闲时歌单失败:', e.message));
+          }
+        } else if (!this.track) {
           this.log('[engine] 切到直播中且当前空闲 → 立即开始播闲时歌单');
           this.next().catch((e) => this.log('[engine] 自动开播失败:', e.message));
         }
       } else if (label === '闲时目标为空') {
+        if (hadManualSource && this.track) this._stopPlaybackAsFinished(true);
         this.notify('warn', '闲时目标为空：未开始自动播放（不会回退到全部已收录）');
       } else if (scope === 'playlists') {
+        if (hadManualSource && this.track) this._stopPlaybackAsFinished(true);
         this.notify('warn', `闲时目标为空：${label} 里还没有歌曲，未开始自动播放`);
       } else {
+        if (hadManualSource && this.track) this._stopPlaybackAsFinished(true);
         this.notify('info', '已切到「直播中」：暂无已保存的播放列表');
       }
       /**
@@ -3043,6 +3685,304 @@ class Engine extends EventEmitter {
   }
 
   /**
+   * **当前待播放列表**（界面「当前待播放列表」卡片的数据源）。
+   *
+   * 与 `_queueSnapshot` 的区别：`queue` 永远只是点歌队列；这里回答
+   * "现在这份播放列表接下来要放什么"：
+   *   · kind='queue'  —— 正在放点歌队列 / 队列里有人等着 → 点歌队列（与原来一致）
+   *   · kind='manual' —— 正在放已收录曲目或某个歌单 → 该来源的待播序列（当前轮次剩余）
+   *   · kind='idle'   —— 正在放闲时歌单 → 本轮闲时序列的完整范围（当前曲用 playing 标出）
+   *   · kind='none'   —— 什么都没在放且队列空
+   * 10Hz 的状态里只带前几条 + rev；界面发现 rev 变了再调 listPending() 拉完整列表。
+   *
+   * @param {number} limit 最多返回多少条待播项
+   */
+  _pendingSnapshot(limit = 10) {
+    const savedKeys = this._savedKeys();
+    // ---- 点歌队列：正在放队列，或队列里已经有人排队（下一步必然先走队列）
+    if (this.playingFromQueue || this.queue.items.length) {
+      const snap = this._queueSnapshot(limit);
+      let resume = null;
+      // 未直播：任意现场都会接回；直播中只接回闲时现场（手动歌单/已收录播完是转去闲时歌单，
+      // 不能提示"回到该歌单"）。与 next() 的恢复规则保持一致。
+      let sus = this.track ? this._suspended : null;
+      if (sus && this.streaming && sus.kind !== 'idle') sus = null;
+      if (sus) {
+        const song = sus.kind === 'manual'
+          ? (sus.seq && sus.seq[sus.idx])
+          : (this._idleSeq && this._idleSeq[sus.idx]);
+        resume = {
+          kind: sus.kind,
+          label: sus.kind === 'manual' ? this._manualLabel(sus.src) : '闲时歌单',
+          name: song ? (song.name || song.title || '') : '',
+          position: Number(sus.position) || 0,
+        };
+      }
+      return { ...snap, kind: 'queue', label: '点歌队列', title: '点歌队列', resume };
+    }
+
+    // ---- 手动播放的本地列表（歌单 / 已收录曲目）
+    if (this.track && this.playingIdle && this._manualSource) {
+      const src = this._manualSource;
+      const label = this._manualLabel(src);
+      const seq = Array.isArray(this._playSeq) ? this._playSeq : [];
+      const idx = this._playIdx;
+      const repeatOne = this.playMode === 'repeat-one';
+      const curKey = dedupeKeyOf(this.track);
+      const cur = {
+        ...this._brief(this.track, {
+          uname: '',
+        }),
+        key: curKey, seq: 0, saved: savedKeys.has(curKey),
+        outsideQueue: false, position: 0,
+      };
+      /**
+       * 非直播：显示的是**播放范围**本身（已收录全部曲目 / 歌单内曲目，按源顺序），
+       * 与播放进度无关 —— 放完一首不会从列表里移出，序号也不动；当前曲用 playing 标出。
+       * 直播：手动播放的曲目已进入点歌队列（kind='queue'），这里只作为在播时的兜底。
+       */
+      if (!this.streaming) {
+        const full = this._manualPool(src).filter((song) => song && !this.blacklist.check(song).blocked);
+        const shown = full.slice(0, limit).map((song, i) => {
+          const key = dedupeKeyOf(song);
+          return {
+            position: i + 1,
+            key,
+            name: song.name || song.title || '未知',
+            artists: song.artists || [],
+            artistText: song.artistText || (song.artists || []).join(' / '),
+            source: song.source,
+            sourceLabel: SOURCE_LABEL[song.source] || song.source,
+            duration: song.duration || 0,
+            uname: '',
+            saved: savedKeys.has(key),
+            playing: key === curKey,
+          };
+        });
+        const rev = `manual-range|${src.kind}|${src.id || ''}|${label}|${curKey}|`
+          + `${this._manualSig(src)}|r${this._savedRev || 0}|${full.length}`;
+        return {
+          kind: 'manual', label, title: label, rev, staticRange: true,
+          current: cur, items: shown, total: full.length, repeatOne, resume: null,
+        };
+      }
+      // 单曲循环下后续曲目不会真的接着播 → 不列出误导性的"待播"
+      const upcoming = (repeatOne || idx < 0) ? [] : seq.slice(idx + 1);
+      // 只构造要发出去的前 limit 条；total 用长度算，避免长歌单在 10Hz 状态里反复全量建对象
+      const shown = upcoming.slice(0, limit).map((song, i) => {
+        const key = dedupeKeyOf(song);
+        return {
+          position: i + 1,
+          key,
+          name: song.name || song.title || '未知',
+          artists: song.artists || [],
+          artistText: song.artistText || (song.artists || []).join(' / '),
+          source: song.source,
+          sourceLabel: SOURCE_LABEL[song.source] || song.source,
+          duration: song.duration || 0,
+          uname: '',
+          saved: savedKeys.has(key),
+        };
+      });
+      // rev 用现成的序列签名（池/顺序/模式/黑名单/最近不重复变化都会变），不再每帧拼接全部曲目
+      const rev = `manual|${src.kind}|${src.id || ''}|${label}|${idx}|${curKey}|`
+        + `${this._playSeqSig || this._manualSig(src)}|r${this._savedRev || 0}|${this.playMode}|${seq.length}`;
+      return {
+        kind: 'manual', label, title: label, rev,
+        current: cur, items: shown, total: upcoming.length, repeatOne, resume: null,
+      };
+    }
+
+    // ---- 闲时歌单
+    if (this.track && this.playingIdle) {
+      // 展示歌单原顺序的完整范围（不暴露随机抽出的内部顺序）；
+      // 实际下一首由播放模式决定（随机现抽 / 顺序往后 / 单曲循环停留）。
+      // 非直播也走这里：_idleSeq 是内部播放序列（随机模式下已打乱），不能拿来当列表展示。
+      const seq = this._idlePoolTracksNow();
+      const repeatOne = this.playMode === 'repeat-one';
+      const curKey = dedupeKeyOf(this.track);
+      const cur = {
+        ...this._brief(this.track, {
+          uname: '',
+        }),
+        key: curKey, seq: 0, saved: savedKeys.has(curKey),
+        outsideQueue: false, position: 0,
+      };
+      /**
+       * 直播中的闲时歌单不是点歌队列：待播卡片展示歌单原顺序的完整范围，当前曲用 playing 标出，
+       * 已播放的曲目保留在列表里（与未直播时手动播放歌单的静态范围一致）。
+       * 实际选曲由 _nextLiveIdleTrack 按当前播放模式决定，不把闲时曲写进点歌历史。
+       */
+      const shown = seq.slice(0, limit).map((song, i) => {
+        const key = dedupeKeyOf(song);
+        return {
+          position: i + 1,
+          key,
+          name: song.name || song.title || '未知',
+          artists: song.artists || [],
+          artistText: song.artistText || (song.artists || []).join(' / '),
+          source: song.source,
+          sourceLabel: SOURCE_LABEL[song.source] || song.source,
+          duration: song.duration || 0,
+          uname: '',
+          saved: savedKeys.has(key),
+          playing: key === curKey,
+        };
+      });
+      const target = this._idleTargetLabel();
+      const idleSig = this.streaming ? this._idleSig() : (this._idleSeqSig || this._idleSig());
+      const rev = `idle-range|${target}|${curKey}|`
+        + `${idleSig}|r${this._savedRev || 0}|${this.playMode}|${seq.length}`;
+      return {
+        kind: 'idle', label: '闲时歌单', title: `闲时歌单（${target}）`, rev, staticRange: true,
+        current: cur, items: shown, total: seq.length, repeatOne, resume: null,
+      };
+    }
+
+    return { kind: 'none', label: '', title: '', rev: 'none', current: null, items: [], total: 0, repeatOne: false, resume: null };
+  }
+
+  /** 完整「当前待播放列表」（界面按需拉取） */
+  listPending() {
+    return this._pendingSnapshot(999);
+  }
+
+  /**
+   * 待播放列表里右键「立刻播放」：
+   *   · 非直播的手动列表（已收录 / 用户歌单）：直接从该曲起播，后续仍按当前模式接着走
+   *   · 直播闲时：立刻切到所选曲，并把这次跳转记进上一首回退栈
+   */
+  async playPending(input = {}) {
+    const key = input && typeof input.key === 'string' ? input.key : '';
+    if (!key) return { ok: false, msg: '缺少要播放的曲目' };
+    const snap = this._pendingSnapshot(1);
+    if (snap.kind === 'manual' && this._manualSource) {
+      const src = this._manualSource;
+      const rawPool = this._manualPool(src);
+      const idx = rawPool.findIndex((s) => s && dedupeKeyOf(s) === key);
+      if (idx < 0 || this.blacklist.check(rawPool[idx]).blocked) {
+        return { ok: false, msg: '这首已经不在待播放列表里了' };
+      }
+      const args = src.kind === 'saved'
+        ? { kind: 'saved', from: idx + 1, fromGiven: true }
+        : { kind: 'playlist', id: src.id, from: idx + 1, fromGiven: true };
+      // 「立刻播放」只是在这份待播列表里跳转，保留本会话已经移出的曲目
+      return this._playManual(args, { keepHidden: true });
+    }
+    if (snap.kind === 'idle' && this.streaming) {
+      const pool = this._idlePoolTracksNow();
+      const song = pool.find((s) => dedupeKeyOf(s) === key);
+      if (!song) return { ok: false, msg: '这首已经不在待播放列表里了' };
+      const cur = this.track || null;
+      const curKey = cur ? dedupeKeyOf(cur) : null;
+      const curIsIdle = !!(cur && this.playingIdle && !this._manualSource && !this.playingFromQueue);
+      if (curIsIdle && curKey && pool.some((s) => dedupeKeyOf(s) === curKey)) {
+        const top = this._idleDrawn.length ? this._idleDrawn[this._idleDrawn.length - 1] : null;
+        if (!top || dedupeKeyOf(top) !== curKey) this._idleDrawn.push(cur);
+      } else if (curKey && !pool.some((s) => dedupeKeyOf(s) === curKey)) {
+        this._idleDrawn = this._idleDrawn.filter((s) => s && dedupeKeyOf(s) !== curKey);
+      }
+      const top = this._idleDrawn.length ? this._idleDrawn[this._idleDrawn.length - 1] : null;
+      if (!top || dedupeKeyOf(top) !== key) this._idleDrawn.push(song);
+      this._idleAfterRemovalKey = null;
+      this.playingIdle = true;
+      this.playingFromQueue = false;
+      this.playingOrdered = false;
+      this._suppressIdle = false;
+      this.stats.played++;
+      await this.load(song, { requester: { uid: 'idle', uname: '闲时歌单' }, requestedAt: Date.now() });
+      this.emit('change');
+      return { ok: true, playing: song.name || song.title || '' };
+    }
+    return { ok: false, msg: '当前列表不支持立刻播放' };
+  }
+
+  /**
+   * 待播放列表里右键「从列表中移出」：只从**本次播放会话**的待播放列表/选曲池里临时隐藏，
+   * 不改写 savedPlaylist、用户歌单，也不触碰任何封面文件；离开本次会话/重新起播后恢复。
+   * 当前曲被移出时仍让它播完，下一首从它原来的后一位接上。
+   */
+  removePending(input = {}) {
+    const key = input && typeof input.key === 'string' ? input.key : '';
+    if (!key) return { ok: false, msg: '缺少要移出的曲目' };
+    const snap = this._pendingSnapshot(1);
+    if (snap.kind === 'manual' && this._manualSource) {
+      const src = this._manualSource;
+      const song = this._manualPool(src).find((s) => s && dedupeKeyOf(s) === key);
+      if (!song) return { ok: false, msg: '这首已经不在待播放列表里了' };
+      const label = song.name || song.title || '';
+      // 先保存旧序列游标：清掉 _playSeq 后，_nextManualTrack 按新池重建时据此锚定原位置的后一首
+      const prevSeq = Array.isArray(this._playSeq) ? this._playSeq.slice() : null;
+      const prevIdx = this._playIdx;
+      this._manualHidden.add(key);
+      // 让序列按隐藏后的可见池重建；不改 config，所以 _manualSig 已把隐藏集合算进去
+      this._playSeq = null;
+      this._playIdx = -1;
+      this._playSeqSig = null;
+      if (prevSeq && prevSeq.length && prevIdx >= 0) this._manualRemovedCursor = { seq: prevSeq, idx: prevIdx };
+      const msg = `已从当前待播放列表移出《${label}》（不改动原歌单/已收录曲目）`;
+      const remaining = this._manualPool(src).filter((s) => s && !this.blacklist.check(s).blocked).length;
+      if (remaining === 0) {
+        // 本次会话把可见曲目全部移出 = 按「曲目播完」收尾：
+        //   · 直播中：交给 next() 按原逻辑转去闲时歌单（队列/点歌前闲时现场由 next 统一接管）
+        //   · 非直播：直接停播、清空播放任务，不落回闲时歌单
+        this.notify('info', msg);
+        if (this.streaming) {
+          this.emit('change');
+          this.next({ force: true }).catch((e) => this.log('[engine] 列表移空后转闲时失败:', e && e.message));
+        } else {
+          this._stopPlaybackAsFinished(true);
+        }
+        return { ok: true, removed: label, msg, listEmptied: true, sessionOnly: true };
+      }
+      this.notify('info', msg);
+      this.emit('change');
+      return { ok: true, removed: label, msg, sessionOnly: true };
+    }
+    if (snap.kind === 'idle') {
+      const poolBefore = this._idlePoolTracksNow();
+      const song = poolBefore.find((s) => s && dedupeKeyOf(s) === key);
+      if (!song) return { ok: false, msg: '这首已经不在待播放列表里了' };
+      const label = song.name || song.title || '';
+      const curKey = this.track ? dedupeKeyOf(this.track) : null;
+      const removedCurrent = !!(curKey && curKey === key);
+      // 预先算出原顺序里“当前曲后面第一首仍存活（且不是被移出这首）”的曲目：
+      // 当前曲被移出时它是下一个入口；当前曲仍在时用于非直播重排后仍从当前曲的后一位接上。
+      let nextKey = null;
+      if (curKey && poolBefore.length > 1) {
+        const ci = poolBefore.findIndex((s) => dedupeKeyOf(s) === curKey);
+        if (ci >= 0) {
+          for (let step = 1; step < poolBefore.length; step++) {
+            const cand = poolBefore[(ci + step) % poolBefore.length];
+            const k = dedupeKeyOf(cand);
+            if (k !== key && k !== curKey) { nextKey = k; break; }
+          }
+        }
+      }
+      this._idleHidden.add(key);
+      this._idleSeq = null;
+      this._idleIdx = -1;
+      this._idleSeqSig = null;
+      const msg = `已从当前待播放列表移出《${label}》（不改动原歌单/已收录曲目）`;
+      const remaining = this._idlePoolTracksNow().length;
+      if (remaining === 0) {
+        // 本次会话的闲时列表已无可播曲目：按列表播完收尾（直播/非直播都停为无播放任务）
+        this.notify('info', msg);
+        this._stopPlaybackAsFinished(true);
+        return { ok: true, removed: label, removedCurrent, msg, listEmptied: true, sessionOnly: true };
+      }
+      // 顺序/列表循环：接当前曲后一位；单曲循环：仍停当前曲；当前曲被移出：接它原位置的后一首
+      this._idleAfterRemovalKey = removedCurrent ? nextKey
+        : (this.playMode === 'repeat-one' ? curKey : nextKey);
+      if (!removedCurrent) this._idleDrawn = this._idleDrawn.filter((s) => !s || dedupeKeyOf(s) !== key);
+      this.notify('info', msg);
+      this.emit('change');
+      return { ok: true, removed: label, removedCurrent, msg, sessionOnly: true };
+    }
+    return { ok: false, msg: '当前列表不支持移出' };
+  }
+
+  /**
    * 已保存播放列表（下播时自动存下来的那份）。
    * `saved` 恒为 true —— 界面三个列表共用一套"加入已保存"按钮渲染，
    * 靠它把这一列画成「已保存 ✓」，不用为这一列另写分支。
@@ -3117,39 +4057,30 @@ class Engine extends EventEmitter {
        return { ok: false, msg: '「已收录曲目」是空的（在列表里点「保存到已收录曲目」往里加歌）' };
     }
     /**
-     * 直播中的自由度**仅限闲时**（2026-09-26 用户定的规则）。
-     *
-     * 直播中「已保存播放列表」就是闲时歌单，用户要的是"**闲时歌单里自由挑一首**"。
-     * 但**点歌队列优先于闲时歌单**（见 6g 的用例）：如果此刻正在播的是观众点的歌，
-     * 手动抢播就等于把观众的点歌顶掉 —— 那不是"自由选曲"，是打断别人。所以那种情况
-     * 仍然拒绝，等回到闲时再选。
-     *
-     * 放行集合：
-     *   · 未直播（这张列表就是普通歌单，怎么点都行）
-     *   · 直播中 + **现在放的这条不是真人点播的**（`playingOrdered`）：
-     *     闲时歌单、以及主播自己排进队列的歌单曲都算 —— 都能自由选曲
-     *   · 直播中 + 什么都没在播（闲时逻辑马上会接管，手动选一首等于选了开头那首）
-     *
-     * 判据用 `playingOrdered` 而不是"在不在已保存列表里"：后者会把
-     * "观众点了一首恰好也在已保存列表里的歌"误判成可以抢（那是实打实的点播曲）。
-     *
-     * 历史（别绕回去）：更早的规则是"直播中一律不可单独播放"，那太严 ——
-     * 主播想听某首只会收到"请先切到未直播"，而切状态代价太大（用户反馈过）。
+     * 2026-12-27 起直播中手动播放 = 点歌（加入待播放队列），不再拒绝任何正在播的状态：
+     * 观众点的歌不会被顶掉（新歌排到队尾），闲时歌单/已收录/歌单被入队曲目抢占时
+     * 记下现场，队列播完回到闲时歌单同一首同一进度。这里只剩「列表为空」的同步检查。
      */
-    if (this.streaming && this.track && this.playingOrdered) {
-      return { ok: false, msg: '现在播的是观众点的歌（点歌优先），要自由选曲请等这首放完' };
-    }
     return null;
   }
 
-  async playSaved({ from = 1 } = {}) {
+  /**
+   * @param {{from?:number, fromGiven?:boolean}} opts
+   *   fromGiven=true 表示用户点的是具体某一行（直播中只把这一首加入点歌列表）；
+   *   省略/false 表示「播放全部」（直播中按顺序把全部已收录曲目加入点歌列表）。
+   */
+  async playSaved({ from = 1, fromGiven = false } = {}) {
     // 已收录作为临时播放来源：只走手动序列（_playSeq），绝不读写 config.idle / savedPlaylist。
-    return this._playManual({ kind: 'saved', from });
+    return this._playManual({ kind: 'saved', from, fromGiven });
   }
 
-  /** 手动从某个用户歌单播放（from 为该歌单内的 1 起行号）；不改 idle、不复制进已收录 */
-  async playPlaylist({ id, from = 1 } = {}) {
-    return this._playManual({ kind: 'playlist', id, from });
+  /**
+   * 手动从某个用户歌单播放（from 为该歌单内的 1 起行号）；不改 idle、不复制进已收录。
+   * 直播中 fromGiven=true（行内 ▶ 从这首开始）→ 整张歌单入队、从该行起循环补全；
+   * 否则整张歌单按原顺序入队。
+   */
+  async playPlaylist({ id, from = 1, fromGiven = false } = {}) {
+    return this._playManual({ kind: 'playlist', id, from, fromGiven });
   }
 
   /**
@@ -3639,6 +4570,8 @@ class Engine extends EventEmitter {
   async skip(user = {}, { local = false, force = false } = {}) {
     // 切歌是"我要听下一首"的显式意图 → 清掉 loading 期间留下的暂停意图
     this._pausePending = false;
+    // 空场时没有可切的歌：拒绝切歌，避免旧逻辑从闲时歌单起播（界面按钮同步禁用）
+    if (this._isVacant()) return { ok: false, reason: 'vacant', msg: '还没有在播或待播的歌' };
     const ownOnly = !this.config.queue || !this.config.queue.danmakuSkip
       || this.config.queue.danmakuSkip.ownOnly !== false;
 
@@ -3763,6 +4696,11 @@ class Engine extends EventEmitter {
 
     // 载入序号：双保险（abort 不保证每个异步分支都立刻退出）
     const seq = ++this._loadSeq;
+    /**
+     * 从指定秒数开始播（恢复被点歌打断的本地曲目时由 next() 通过 meta.resumeAt 传入）。
+     * 普通切歌不带这个字段 → 0，行为与原来完全一致。
+     */
+    const resumeAt = Math.max(0, Number(meta.resumeAt) || 0);
     if (process.env.NEKOFM_TRACE === '1') this.log(`[engine] load seq=${seq}`, song.name || song.title, 'meta=' + JSON.stringify(meta && meta.requester || null));
     const stale = () => seq !== this._loadSeq;
 
@@ -3773,7 +4711,7 @@ class Engine extends EventEmitter {
       requestedAt: meta.requestedAt || Date.now(),
       startedAt: Date.now(),
     };
-    this.playback = { ...this.playback, status: 'loading', position: 0, duration: song.duration || 0, error: '' };
+    this.playback = { ...this.playback, status: 'loading', position: resumeAt, duration: song.duration || 0, error: '' };
     this.streamUrl = '';
     this.lyricTimeline = { meta: {}, lines: [] };
     this.lyricRev++;
@@ -3877,6 +4815,8 @@ class Engine extends EventEmitter {
         volume: this.playback.volume,
         deviceId: this.playback.deviceId,
         startPaused: !!this._pausePending,
+        // 0 = 从头播；>0 = 播放核心在 loadedmetadata 后定位到该秒数（见 player.js 的 play()）
+        resumeAt,
         /**
          * **带上载入序号**（2026-09-26 加）：播放核心把它回填到每一次
          * playerStatus / playerPosition 上报里，engine 用它做**精确的过期判定** ——
@@ -5321,6 +6261,35 @@ class Engine extends EventEmitter {
   }
 
   /**
+   * 是否处于「空场」：没有正在播的歌，也没有任何待播任务（点歌队列 / 手动列表 / 点歌前现场）。
+   * 用户 2026-12-27 定：只有这种状态（实际只会在刚启动时出现）禁用上一首 / 下一首，
+   * 点「播放/暂停」则改为在已收录曲目里随机起播一首。
+   */
+  _isVacant() {
+    return !this.track
+      && !this.queue.items.length
+      && !this._manualSource
+      && !this._suspended;
+  }
+
+  /**
+   * 从「已收录曲目」里等概率挑一首可播的歌（跳过黑名单），返回它在已收录列表里的行号（1 起）。
+   * 行号直接喂给 _playManual({ kind:'saved', from, fromGiven:true })：
+   *   · 未直播 → 以已收录完整列表为静态播放范围，从这首开始播；
+   *   · 直播中 → 等同手动点这一首，只把这首加入点歌队列并开始播放。
+   * 没有可播曲目返回 null。
+   */
+  _randomSavedPick() {
+    const cands = [];
+    (this.config.savedPlaylist || []).forEach((it, i) => {
+      const song = it && it.song;
+      if (song && !this.blacklist.check(song).blocked) cands.push(i + 1);
+    });
+    if (!cands.length) return null;
+    return cands[Math.floor(Math.random() * cands.length)];
+  }
+
+  /**
    * 暂停 / 恢复。
    *
    * `_pausePending`（2026-09-26 加）：记录"用户在解析直链期间按了暂停"的意图。
@@ -5352,10 +6321,12 @@ class Engine extends EventEmitter {
    * 现在按"这个按钮到底该做什么"分三种情况：
    *   1. 有曲目（暂停中 / 加载中）→ 正常恢复
    *   2. 没有曲目但**队列里有歌** → 直接开播（这才是"播放"按钮的直觉行为）
-   *   3. 也没有队列 → 什么都不做，如实说明去哪开播，状态保持 idle
+   *   3. 没有曲目、也没有任何待播任务（空场，见 _isVacant）→ 在已收录曲目里随机起播一首
+   *      （直播中经 _playManual 走点歌队列：只把随机选中的那首加入点歌队列）；
+   *      已收录里没有可播曲目时才什么都不做，如实说明，状态保持 idle
    *
-   * 注意**不**自动去播「已保存播放列表」：那是一个独立的入口
-   * （列表页的「播放已保存歌单」），点"播放"不该意外启动一整张歌单。
+   * 注意只随机挑一首作为起点：未直播时后续仍按已收录列表与当前播放模式走，
+   * 不会把已收录整张当成用户歌单塞进点歌队列。
    */
   resume() {
     this._pausePending = false;
@@ -5365,7 +6336,17 @@ class Engine extends EventEmitter {
         this.next().catch(() => { /* 失败会走 notify */ });
         return { ok: true, started: true };
       }
-       this.notify('info', '还没有在播的歌：先在「点歌」里点一首，或到「已收录曲目」页点「播放全部」开始');
+      if (this._isVacant()) {
+        const from = this._randomSavedPick();
+        if (from != null) {
+          this._playManual({ kind: 'saved', from, fromGiven: true })
+            .catch((e) => this.log('[engine] 播放/暂停随机起播失败：' + ((e && e.message) || e)));
+          return { ok: true, started: true, random: true };
+        }
+        this.notify('info', '「已收录曲目」里还没有可播放的歌：先收藏或导入一些曲目，再点播放');
+      } else {
+        this.notify('info', '还没有在播的歌：先在「点歌」里点一首，或到「已收录曲目」页点「播放全部」开始');
+      }
       this.emit('change');   // 让界面把状态重新拉一次（保持 idle，不做假）
       return { ok: false, reason: 'nothing_to_play' };
     }
@@ -5434,13 +6415,26 @@ class Engine extends EventEmitter {
   /** 封面地址：网易云直接用远端图；B站经本地代理（客户端网络差异大）；本地走本地封面服务 */
   coverUrlFor(track) {
     if (!track) return '';
+    let cover = track.cover || '';
+    // 旧版曾把「本地 /stream/img 代理后的完整地址」直接写进歌单快照（如 B 站封面）。
+    // 它里面的 URL 编码串仍含 hdslb.com，会被下面的 B 站分支再包一层并追加尺寸后缀，
+    // 形成嵌套代理（/stream/img 502）。先解出代理前的远端地址，统一按当前 serverBase 重建。
+    if (/^(?:https?:)?\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/stream\//i.test(cover) || /^\/stream\//i.test(cover)) {
+      try {
+        const u = new URL(cover, 'http://127.0.0.1');
+        if (u.pathname === '/stream/img') {
+          const inner = u.searchParams.get('url') || '';
+          if (/^https?:\/\//i.test(inner)) cover = inner;
+        }
+      } catch { /* 无法解析的历史地址保持原样 */ }
+    }
     // 历史错误地址指向的是无关的占位广告图，绝不能交给 repairNeteaseCover 哈希反推。
-    if (/^https?:\/\/p[1-4]\.music\.126\.net\/(\d+)\/\1\.jpg(?:\?|$)/i.test(track.cover || '')) {
+    if (/^https?:\/\/p[1-4]\.music\.126\.net\/(\d+)\/\1\.jpg(?:\?|$)/i.test(cover)) {
       return this._coverFixes.get(String(track.id)) || '';
     }
     // 顺手修掉历史数据里"朴素拼出来的"坏网易云封面 URL（见 repairNeteaseCover），
     // 这样用户 config 里存着的旧封面不用手改也能正常显示
-    track = { ...track, cover: repairNeteaseCover(track.cover) };
+    track = { ...track, cover: repairNeteaseCover(cover) };
     // 旧已收录快照可能没带 source，只留了本地文件路径；它仍然属于本地曲库。
     if ((track.source === 'local' || (!track.source && track.file)) && track.file) {
       const c = this.local.coverFileFor ? this.local.coverFileFor(track.file) : null;
@@ -5514,6 +6508,12 @@ class Engine extends EventEmitter {
       },
       queue: this._queueSnapshot(8),
       /**
+       * 当前待播放列表（界面卡片的数据源）：放点歌队列时就是队列；
+       * 放歌单 / 已收录曲目 / 闲时歌单时是那份列表接下来的待播曲目。
+       * 与 queue 一样只带前 8 条 + rev，完整列表按需调 listPending。
+       */
+      pending: this._pendingSnapshot(8),
+      /**
        * `via` 告诉界面当前走的是哪条通道：
        *   - `openlive`：官方开放平台 —— **房间由身份码绑定决定，界面上的房间号无效**
        *   - `browser` ：系统浏览器通道（房间号生效）
@@ -5561,6 +6561,8 @@ class Engine extends EventEmitter {
       /** 播放器状态：模式/静音/历史/闲时/缓存/收藏 */
       player: {
         mode: this.playMode,
+        /** 空场：没有在播曲目也没有任何待播任务（控制台据此禁用上一首/下一首，见 _isVacant） */
+        vacant: this._isVacant(),
         muted: this.muted,
         volume: this.playback.volume,
         historyCount: this.history.length,

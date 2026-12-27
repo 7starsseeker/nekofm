@@ -275,6 +275,8 @@
   .pb-ctl { display: flex; align-items: center; gap: 5px; justify-content: center; flex-wrap: wrap; }
   /* 按钮文字一律不换行 —— 否则窄按钮里「上一首」会被压成竖排（实测如此） */
   .pb-ctl button, .pb-right button { white-space: nowrap; font-size: 13px; padding: 4px 9px; }
+  /* 空场时上一首/下一首被禁用（见 face-live.js renderQueue）：给出看得见的置灰反馈 */
+  .pb-ctl button:disabled { opacity: .4; cursor: not-allowed; }
   .pb-prog { display: flex; align-items: center; gap: 8px; }
   /* 进度条铺满中间列（.bar 本体没有宽度，是靠 flex 撑开的） */
   .pb-prog .bar { flex: 1 1 auto; width: 100%; min-width: 180px; }
@@ -503,10 +505,10 @@
 
   <!-- 队列 -->
   <div class="card">
-    <h2>当前播放列表 <span id="qCount" class="tip"></span></h2>
-    <div class="tip">点歌与「打开本地文件」一视同仁排队，<b>按顺序播放</b>。第一行是<b>正在播放</b>的那首；播完会移到「已播放」（手动切走的也算播完）。<b>列表长了可以在框内滚动</b>，不必翻整页。</div>
+    <h2><span id="qTitle">当前播放列表</span> <span id="qCount" class="tip"></span></h2>
+    <div id="qHint" class="tip">点歌与「打开本地文件」一视同仁排队，<b>按顺序播放</b>。第一行是<b>正在播放</b>的那首；播完会移到「已播放」（手动切走的也算播完）。<b>列表长了可以在框内滚动</b>，不必翻整页。</div>
     <ul id="queue" class="q scroll"></ul>
-    <div class="row" style="margin-top:8px">
+    <div class="row" id="qActions" style="margin-top:8px">
       <button id="btnClearQ">清空队列</button>
       <span class="tip">每项可「置顶」或直接拉黑（拉黑会同时把它撤下队列）</span>
     </div>

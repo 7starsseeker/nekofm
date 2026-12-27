@@ -147,14 +147,26 @@ class SongQueue extends EventEmitter {
     return { ok: false, reason, msg: REASON_TEXT[reason] || '点歌失败' };
   }
 
-  /** 取出下一首并设为在放（同时写入历史用于去重） */
-  next() {
+  /**
+   * 取出下一首并设为在放（同时写入历史用于去重）。
+   * @param {'order'|'shuffle'|string} [mode='order'] 播放模式：shuffle 从待播里随机抽一首；
+   *   其余模式（顺序 / 单曲循环 / 列表循环）都按先来后到取队首。
+   */
+  next(mode = 'order') {
     if (this.current) {
       this.history.unshift({ key: this.current.key, at: Date.now() });
       if (this.history.length > this.historySize) this.history.length = this.historySize;
       this.emit('finish', this.current);
     }
-    const item = this.items.shift() || null;
+    let item = null;
+    if (this.items.length) {
+      if (mode === 'shuffle') {
+        const idx = Math.floor(Math.random() * this.items.length);
+        item = this.items.splice(idx, 1)[0];
+      } else {
+        item = this.items.shift();
+      }
+    }
     this.current = item;
     this.emit('change', this.list());
     if (item) this.emit('play', item);

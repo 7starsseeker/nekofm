@@ -929,7 +929,7 @@ test('playSaved / playPlaylist：不改 config.idle、不复制进已收录；�
   assert.equal(engine.track.name, 's2');
   engine.setPlayMode('order');
   n = await engine.next({ force: true });
-  assert.equal(n.song.name, 's1', '切换播放模式清空手动游标后从新序列头开始');
+  assert.equal(n.song.name, 's3', '切换播放模式保留当前歌曲，下一首从其后继续');
   assert.equal(JSON.stringify(engine.config.idle), idleBefore);
   assert.equal(JSON.stringify(engine.config.savedPlaylist), savedBefore);
 
@@ -977,25 +977,26 @@ test('playSaved / playPlaylist：不改 config.idle、不复制进已收录；�
   await Promise.all([engine.playPlaylist({ id: p.id, from: 1 }), engine.playPlaylist({ id: p.id, from: 3 })]);
   assert.equal(engine.track.name, 'c', '最后一次点击胜出');
 
-  // 观众点歌在播时（streaming + track + playingOrdered）拒绝手动 playSaved / playPlaylist
+  // 观众点歌在播时（streaming + track + playingOrdered）手动 playSaved / playPlaylist 改为加入点歌队列，不打断当前曲
   engine.streaming = true;
   engine.track = localSong('点歌');
   engine.playingOrdered = true;
   const savedCountBefore = engine.config.savedPlaylist.length;
   const guard1 = await engine.playPlaylist({ id: p.id });
   const guard2 = await engine.playSaved();
-  assert.equal(guard1.ok, false);
-  assert.ok(guard1.msg.includes('点歌优先'));
-  assert.equal(guard2.ok, false);
-  assert.ok(guard2.msg.includes('点歌优先'));
+  assert.equal(guard1.ok, true);
+  assert.equal(guard1.queued, 3);
+  assert.equal(guard2.ok, true);
+  assert.equal(guard2.queued, 3);
   assert.equal(engine.track.name, '点歌');
   assert.equal(engine.config.savedPlaylist.length, savedCountBefore);
 
-  // 直播中但非观众点播（闲时/主播自己排的）允许手动播放
+  // 直播中再次手动播同一歌单：已在待播队列里的曲目不重复加入，也不打断当前曲
   engine.playingOrdered = false;
   r = await engine.playPlaylist({ id: p.id, from: 1 });
-  assert.equal(r.ok, true);
-  assert.equal(engine.track.name, 'a');
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'duplicate');
+  assert.equal(engine.track.name, '点歌');
 });
 
 test('queuePlaylist：整歌单 force 入队、去重正在播、clearFirst 只清待播队列、空/不存在拒绝、不改 idle/已收录', () => {
@@ -1070,12 +1071,12 @@ test('命令层：playPlaylist 立刻回执带 from/total/id、wait:true 返回�
   const empty = engine.createPlaylist({ name: '空指令' }).playlist;
   assert.equal((await handler({ action: 'playPlaylist', id: empty.id })).ok, false);
   assert.equal((await handler({ action: 'playPlaylist', id: 'missing' })).ok, false);
-  // 观众点歌中：同步拒绝带 msg
+  // 观众点歌中：直播中的手动播放歌单改为整单加入点歌队列
   engine.streaming = true;
   engine.playingOrdered = true;
   r = await handler({ action: 'playPlaylist', id: p.id });
-  assert.equal(r.ok, false);
-  assert.ok(r.msg.includes('点歌优先'));
+  assert.equal(r.ok, true);
+  assert.ok(r.msg.includes('已加入点歌列表'));
   engine.streaming = false;
   engine.playingOrdered = false;
 

@@ -307,12 +307,13 @@ function createCommandHandler({ engine, saveConfig = () => {}, hooks = {}, onCon
         const total = (pl.playlist.songs || []).length;
         if (!total) return { ok: false, msg: `歌单「${pl.playlist.name}」是空的，先添加歌曲再播放` };
         const from = Math.max(1, Math.min(Number(cmd.from) || 1, total));
-        const p = engine.playPlaylist({ id: cmd.id, from: Number(cmd.from) || 1 })
+        const fromGiven = cmd.from != null && Number(cmd.from) > 0;
+        const p = engine.playPlaylist({ id: cmd.id, from: Number(cmd.from) || 1, fromGiven })
           .then((r) => {
             if (r && !r.ok) engine.notify('warn', r.msg || `播放歌单「${pl.playlist.name}」失败`);
             return r;
           });
-        return fireAndForget(p, cmd, '已开始播放', { from: Number(cmd.from) ? from : 0, total, id: cmd.id });
+        return fireAndForget(p, cmd, engine.streaming ? '已加入点歌列表' : '已开始播放', { from: fromGiven ? from : 0, total, id: cmd.id });
       }
       case 'queuePlaylist': return engine.queuePlaylist({ id: cmd.id, clearFirst: !!cmd.clearFirst });
 
@@ -337,6 +338,26 @@ function createCommandHandler({ engine, saveConfig = () => {}, hooks = {}, onCon
        * 就来拉这一条完整列表 —— 队列变化是人力频率，多这一次请求可以忽略。
        */
       case 'listQueue': return { ok: true, ...engine.listQueue() };
+      /**
+       * 完整「当前待播放列表」：放歌单 / 已收录曲目 / 闲时歌单时列出那份列表的待播曲目。
+       * 与 listQueue 同理由：state 10Hz 只带前几条 + rev，这里按需给完整列表。
+       */
+      case 'listPending': return { ok: true, ...engine.listPending() };
+      /** 待播放列表右键：立刻播放这一首（后面仍按当前播放模式接着走） */
+      case 'playPending': {
+        const p = engine.playPending(cmd).then((r) => {
+          if (r && r.ok) { try { saveConfig(engine.config); } catch { /* 忽略 */ } }
+          else if (r && r.msg) engine.notify('warn', r.msg);
+          return r;
+        });
+        return fireAndForget(p, cmd, '已开始播放');
+      }
+      /** 待播放列表右键：从底层来源（已收录 / 用户歌单 / 闲时歌单配置）真正移出 */
+      case 'removePending': {
+        const r = engine.removePending(cmd);
+        if (r.ok) saveConfig(engine.config);
+        return r;
+      }
       /** 把已保存歌单当本地歌单直接播放（待机时想放点东西） */
       case 'playSaved': {
         /**
@@ -358,7 +379,8 @@ function createCommandHandler({ engine, saveConfig = () => {}, hooks = {}, onCon
         // 同样不能等：内部要走完整 load()（联网取流 + 匹配歌词），
         // 等它就等于占着一条连接几十秒（见 fireAndForget 注释）。
         // 配置落盘挂在 promise 的 then 上，不阻塞回执。
-        const p = engine.playSaved({ from: Number(cmd.from) || 1 })
+        const fromGiven = cmd.from != null && Number(cmd.from) > 0;
+        const p = engine.playSaved({ from: Number(cmd.from) || 1, fromGiven })
           .then((r) => {
             if (r && r.ok) { try { saveConfig(engine.config); } catch { /* 忽略 */ } }
             // 异步阶段才发现的失败（比如那一行被黑名单滤掉、取不到可播曲目）
@@ -372,7 +394,7 @@ function createCommandHandler({ engine, saveConfig = () => {}, hooks = {}, onCon
          * 用 0 表示"没说具体哪一行" —— 真实落点由引擎随后 notify
          * （那里有真实的 idx+1/总数 + 歌名）。
          */
-        return fireAndForget(p, cmd, '已开始播放', { from: Number(cmd.from) ? from : 0, total });
+        return fireAndForget(p, cmd, engine.streaming ? '已加入点歌列表' : '已开始播放', { from: fromGiven ? from : 0, total });
       }
       case 'queueSaved': {
         const r = engine.queueSaved({ clearFirst: !!cmd.clearFirst });

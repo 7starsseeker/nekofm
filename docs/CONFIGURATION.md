@@ -192,7 +192,7 @@
 | `savedPlaylist` | **已收录曲目**的内部保存字段（保留旧字段名兼容）；歌曲完全相同的重复项只留首次。`idle.scope=all_collected` 时全部作为闲时曲池 |
 | `userPlaylists` | 用户歌单数组，与已收录独立。每项 `{ id, name, description, theme, createdAt, updatedAt, songs: [{ entryId, addedAt, song }] }`；`song` 是完整快照，从 `savedPlaylist` 移除不级联，删除歌单不影响已收录或其他歌单。同名（忽略大小写与首尾空白）会被拒绝；同一歌单按 `dedupeKey` 去重保留首次，跨歌单可重复 |
 | `playback` | 只有播放模式（`order` / `repeat-all` / `repeat-one` / `shuffle`） |
-| `idle` | 直播闲时：`{ enabled, scope: 'all_collected' \| 'playlists', playlistIds, avoidRecent, shuffle }`。旧 `{ source, playlistId }` 读入时迁移为 `all_collected`；`playlistIds` 与 `scope` 无关地保留用户选择，已删除的歌单 id 自动清理。进入直播只打开 `enabled`，不覆盖目标；手动点播不改这里 |
+| `idle` | 直播闲时：`{ enabled, scope: 'all_collected' \| 'playlists', playlistIds, avoidRecent, shuffle }`。旧 `{ source, playlistId }` 读入时迁移为 `all_collected`；`playlistIds` 与 `scope` 无关地保留用户选择，已删除的歌单 id 自动清理。进入直播只打开 `enabled`，不覆盖目标；非直播手动点播不改这里。直播中手动播单曲 / 已收录 / 歌单按点歌入队，不写回本配置；队列播完回闲时池并按当前 `playback.mode` 继续，随机抽取遵守 `avoidRecent` |
 | `overlay` | 叠加层样式：主题、字体/对齐、字号/最小字号、四边安全区、长句优先单行、颜色、描边、底板、行数、翻译/罗马音开关、信息栏；底部歌词条的独立外观见 `strip*` 键 |
 | `player` | 输出设备（`deviceId` / `deviceLabel`，供 `setSinkId`）、音量 `volume` / 静音 `muted`、歌词提前量 `prerollMs`、动态音量 `autoGain`（`enabled` / `targetDb`）、声音处理 `audioFx`（`{ eq:{enabled,preset,gains[5]}, fade:{enabled,inMs,outMs}, loudness:{enabled} }`；预设 id：`flat / pop / rock / jazz / classical / bass / vocal / electronic / custom`；缺省按原声 / 淡入 250ms、淡出 180ms / 响度开处理，但只有曲目带真实标签才产生非零增益） |
 | `demo` | 演练模式素材开关 |

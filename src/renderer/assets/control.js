@@ -76,6 +76,11 @@
 
 (function () {
   const $ = (id) => document.getElementById(id);
+  const coverEl = $('cover');
+  if (coverEl) {
+    coverEl.addEventListener('load', () => { coverEl.style.visibility = ''; });
+    coverEl.addEventListener('error', () => { coverEl.style.visibility = 'hidden'; });
+  }
   const api = async (body) => {
     const r = await fetch('/api/command', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -428,8 +433,20 @@
      * 于是同一首歌在覆盖层正常、在控制台却是裂的。
      */
     const coverUrl = (s.nowPlaying && s.nowPlaying.cover) || (t && t.cover) || '';
-    if (coverUrl) { $('cover').src = coverUrl; $('cover').style.display = 'block'; }
-    else { $('cover').style.display = 'none'; }
+    if (coverUrl) {
+      // 状态每 100ms 重绘一次：同一地址只赋一次 src。反复赋同一个 src 也会让浏览器
+      // 重新加载图片（实测 15 次赋值触发 15 次 load），坏图则会不停闪裂图图标。
+      if (coverEl.dataset.want !== coverUrl) {
+        coverEl.dataset.want = coverUrl;
+        coverEl.style.visibility = '';
+        coverEl.style.display = 'block';
+        coverEl.src = coverUrl;
+      }
+    } else {
+      delete coverEl.dataset.want;
+      coverEl.removeAttribute('src');
+      coverEl.style.display = 'none';
+    }
     const dur = pb.duration || (t && t.duration) || 0;
     $('time').textContent = `${fmt(pb.position)} / ${fmt(dur)}`;
     $('prog').style.width = dur ? Math.min(100, (pb.position / dur) * 100).toFixed(1) + '%' : '0%';

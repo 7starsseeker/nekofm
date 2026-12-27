@@ -126,11 +126,13 @@ function makeAudio(file, title, artist = '测试歌手', seconds = 5) {
     await engine.next();
     await sleep(250);
     const firstQ = engine.track && engine.track.title;
-    await engine.next();
+    const queueRepeat = await engine.next();
     await sleep(250);
-    ok('当前列表恒为顺序：即使选了单曲循环也照常往下走',
-      engine.track && engine.track.title !== firstQ, `${firstQ} → ${engine.track && engine.track.title}`);
-    ok('播完的从当前列表移除', engine.queue.items.length === 0, `剩余 ${engine.queue.items.length}`);
+    ok('点歌队列服从单曲循环：停在当前曲，不前进到下一首',
+      !!queueRepeat && queueRepeat.repeat === true && engine.track && engine.track.title === firstQ,
+      `${firstQ} → ${engine.track && engine.track.title}`);
+    ok('单曲循环时待播放队列原样保留', engine.queue.items.length === 1 && engine.queue.items[0].song.title === names[1],
+      `剩余 ${engine.queue.items.length}（${engine.queue.items.map((i) => i.song.title).join('、')}）`);
 
     // 单曲循环作用于**闲时歌单**
     engine.setPlayMode('repeat-one');
@@ -1340,8 +1342,8 @@ function makeAudio(file, title, artist = '测试歌手', seconds = 5) {
     await engine.next();
     await sleep(400);
     const g2 = engine.playSavedGuard();
-    ok('正在播观众点的歌时，直播中拦下手动选曲（点歌优先）',
-      !!g2 && /点歌/.test(g2.msg || ''), g2 ? g2.msg : '竟然放行了');
+    ok('正在播观众点的歌时，直播中手动选曲改为入队点歌（不再拒绝）',
+      g2 === null, g2 ? g2.msg : '放行入队');
 
     // 反向续：清掉点歌回到空闲，又该放行
     resetQueue();

@@ -167,17 +167,14 @@ src/
   Node CLI / 自检等不带 `Origin` 的本机调用照常。`_json` 的 `Access-Control-Allow-Origin: *` 未改，
   但跨站带自定义 JSON 头的请求仍需预检，而上述校验会把跨站 `Origin` 拒在 403。
 
-### 直播闲时与手动播放解耦
+### 待播放列表、播放模式与直播 / 非直播点歌（0.9.2）
 
-- `config.idle`：`{ enabled, scope: 'all_collected' | 'playlists', playlistIds: [],
-  avoidRecent, shuffle }`。旧 `{ source, playlistId }` 读入时迁移为 `all_collected`。
-  「全部已收录曲目」= savedPlaylist；「指定歌单」= 按 playlistIds 顺序做并集并按 dedupeKey 首次去重。
-- 进入直播只把 `idle.enabled` 置真，**不再覆盖**用户选择的目标；目标为空时明确警告按空池处理，
-  不回退到全部已收录。歌单增删改/排序后序列签名失效，下一首起按最新歌单生效；删除歌单会清理对它的
-  配置引用（仅指定歌单范围），已收录与其他歌单不受影响。
-- 手动播放（playSaved / playPlaylist）走独立手动序列与游标，**不改 config.idle**；队列有歌时队列优先，
-  手动序列不会被闲时自动接管。直播中正在播观众点歌时仍由 playSavedGuard 拒绝抢播。
-- 顺序/单曲/随机、avoidRecent 与黑名单过滤继续由同一套闲时序列实现生效。
+- **配置与闲时池**：`config.idle` 仍为 `{ enabled, scope: 'all_collected' | 'playlists', playlistIds: [], avoidRecent, shuffle }`；旧 `{ source, playlistId }` 读入时迁移为 `all_collected`。「全部已收录曲目」= `savedPlaylist`，「指定歌单」= 按 `playlistIds` 顺序做并集并按 `dedupeKey` 首次去重。进入直播只把 `idle.enabled` 置真，不覆盖目标；目标为空按空池处理并警告，不回退到全部已收录。歌单增删改 / 排序后序列签名失效，下一首起按最新歌单生效；删除歌单会清理配置引用（仅指定歌单范围）。
+- **播放模式的统一语义**：`engine.next()` 先把 `queue.next(idleMode)` 作为点歌队列的唯一出口——`order` 取队首、`shuffle` 从剩余队列随机抽一项不放回、`repeat-one` 在当前曲为队列 / 闲时 / 手动曲且非 `force` 时原地重载当前曲并直接返回（队列不动，`force` 才真换曲）、`repeat-all` 保持队列清空后由历史回填。手动歌单（`_nextManualTrack`）与直播闲时（`_nextLiveIdleTrack`）：顺序 / 列表循环按来源原顺序，随机每次下一首实时从可播池抽取并用 `recentPlayed` 避开 `avoidRecent` 首（候选不足才逐级放宽），单曲循环停当前。直播闲时展示固定为来源顺序全量范围，`_idleDrawn` 只作上一首回退栈，不泄露内部随机顺序。
+- **待播放数据流**：`_pendingSnapshot(limit)` 按三种来源产出 `state.pending`：`kind:'queue'`（`playingFromQueue` 或队列非空，复用 `_queueSnapshot`，可带 `resume` 提示回哪首）、`kind:'manual'`（非直播播已收录 / 歌单：`_manualPool` 经黑名单过滤后的**完整静态播放范围**，当前曲 `playing` 标出，`staticRange:true`，已播保留）、`kind:'idle'`（闲时池 `_idlePoolTracksNow` 的来源原顺序全量，当前曲标出，`staticRange:true`，已播保留）。10Hz 状态只带前 8 条与 `rev`；`face-live.js` 见 `rev` 变化调 `listPending` 拉完整列表，避免长列表被 8 条快照截短、滚动位置被浏览器夹回顶部。`listPending` / `playPending({key})` / `removePending({key})` 已在 `commands.js` 接线；移出只记会话内隐藏集合，不改源配置，直播 idle 由池重建找回。
+- **直播中手动播放入队**：`_enqueueManualLive({kind,id,from,fromGiven})` 把已收录单曲（只一首）/ 已收录全部 / 整张歌单（`from` 起回绕补全）加入点歌队列；`_manualPlaybackGuard` 恒放行仅为兼容旧调用方。入队复用队列的播放中 / 待播去重与黑名单闸门，全部跳过返回失败原因；正在播 `playingFromQueue` 时只排队不打断；否则 `_preemptForOrder` 先 `_suspendLocalPlayback()` 记下非直播现场再切到点歌队列，空闲则直接起播。直播中 Q 队列播完只允许接回 `sus.kind==='idle'` 的挂起现场（原闲时曲与秒数），点歌前的手动歌单 / 已收录现场丢弃并转入闲时歌单。
+- **非直播点歌现场恢复**：`_preemptForOrder` 在 `!streaming` 时调用 `_suspendLocalPlayback()`，保存来源 `src`、实际行走序列 / 游标、被打断曲目与 `position`；`next()` 在队列无待播项时消费一次 `_suspended`，`_resumeSuspended()` 优先回原顺序里的同一首带 `resumeAt` 重新 `load`；来源列表或模式改变则按新列表定位到下一首可播曲继续，失效则走原流程。主动另播其它本地来源会清除旧现场。非直播 idle / 手动随机有 `_pendingSavedEntry` 入口逻辑处理跨来源接管。
+- **记账、状态与封面修复**：队列曲在真正被切走前由 `_rememberHistory(wasIdle)` 记入「已播放」；闲时 / 手动歌单曲只进 `recentPlayed`，`_pendingSavedEntry` 首曲与原地重播不重复记。`state.pending` 额外含 `repeatOne`；播放器 load / state 增加 `resumeAt` 与 `vacant`（无在播、无待播、无挂起现场时禁用上一首 / 下一首，播放 / 暂停从已收录等概率随机起播，直播中转为点歌入队）。封面侧 `coverUrlFor` 解旧 `/stream/img?url=` 嵌套再按当前 `serverBase` 重建，网易云旧坏封面映射落盘只补缺项；`control.js` 仅在封面地址变化时赋 `src` 并在 load / error 清状态。
 
 ### 声音处理链（VoiceFox 借鉴）
 
@@ -421,7 +418,7 @@ Electron（UA / UA-CH 全套伪装、多个 Chromium 版本都试过）与 Node 
 
 | 层 | 入口 | 是否联网 | 说明 |
 |---|---|---|---|
-| 单元 | `npm test` | 否 | 静态版面（shell-faces）/ 用户歌单 / 本地元数据 / 库诊断 / 歌单增量同步 / 下载账本 / 歌词解析 / 队列 / 黑名单 / 本地 / 播放器状态机 / 封面状态 / 开播轮询（room-watch）；`renderer-audio-fx.test.js` 为单独脚本，当前不在 `npm test` 链中 |
+| 单元 | `npm test` | 否 | 静态版面（shell-faces）/ 用户歌单 / 待播放列表与播放模式 / 非直播点歌现场恢复 / 本地元数据 / 库诊断 / 歌单增量同步 / 下载账本 / 歌词解析 / 队列 / 黑名单 / 本地 / 播放器状态机 / 封面状态 / 开播轮询（room-watch）；`renderer-audio-fx.test.js` 为单独脚本，当前不在 `npm test` 链中 |
 | 端到端 | `npm run test:e2e` | 否（有联网预检） | 点歌 → 取流 → 歌词 → SSE → 代理 → 演练 → 安全 |
 | 测试中心 | `npm run test:center` | 否 | 与界面里「测试中心」同一份清单，**共 91 项**（离线 71 / 联网 20） |
 | 联网 | `npm run test:live`、`npm run test:center:net` | 是 | 打真实接口，需要网络与（部分项）登录态 |

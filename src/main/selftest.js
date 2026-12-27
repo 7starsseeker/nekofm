@@ -1121,8 +1121,9 @@ class SelfTest {
             e.setPlayMode(before || 'order');
             return { ok: allOk && bad, detail: modes.join(' / ') + '，非法值被拒=' + bad };
           } },
-          { id: 'repeatOne', name: '播放模式只作用于"点歌队列之外"的播放', run: async () => {
-            // 语义（用户定）：点歌队列恒为顺序播放；闲时/已保存歌单才吃模式。
+          { id: 'repeatOne', name: '单曲循环对点歌队列与闲时都生效（停在当前曲）', run: async () => {
+            // 语义（2026-12-27 用户定）：点歌队列同样服从播放模式 ——
+            // 顺序=顺着待播放；随机=在待播里随机抽；单曲循环=停在当前这首，待播原样不动。
             /**
              * ⚠️ 必须把**队列**也一起快照（2026-09-26 修）。
              *
@@ -1133,40 +1134,64 @@ class SelfTest {
             const save = {
               mode: e.playMode, track: e.track, meta: e.trackMeta,
               idle: e.config.idle && e.config.idle.enabled, playingIdle: e.playingIdle,
+              playingFromQueue: e.playingFromQueue, playingOrdered: e.playingOrdered,
+              manualSource: e._manualSource, playSeq: e._playSeq, playIdx: e._playIdx, playSeqSig: e._playSeqSig,
+              idleSeq: e._idleSeq, idleIdx: e._idleIdx, idleSeqSig: e._idleSeqSig, suspended: e._suspended,
+              history: e.history.slice(), recent: e.recentPlayed.slice(), played: e.stats.played,
               queue: { items: e.queue.items.slice(), current: e.queue.current, history: e.queue.history.slice() },
             };
-            if (e.config.idle) e.config.idle.enabled = false;
-            const fake = { source: 'local', id: '__selftest__', name: '自检曲', title: '自检曲', duration: 3 };
-            e.track = fake; e.trackMeta = { requester: { uid: 'x', uname: '自检' } };
+            // 自检只验证流转判断，不真的去取流/出声
+            const origLoad = e.load;
+            e.load = async () => {};
+            try {
+              if (e.config.idle) e.config.idle.enabled = false;
+              const fake = { source: 'local', id: '__selftest__', name: '自检曲', title: '自检曲', duration: 3 };
+              const fakeB = { source: 'local', id: '__selftest_b__', name: '自检曲B', title: '自检曲B', duration: 3 };
+              const curItem = { seq: 1, key: 'local:__selftest__', song: fake, uid: 'q', uname: '自检' };
+              e.track = fake; e.trackMeta = { requester: { uid: 'q', uname: '自检' } };
+              e._suspended = null;
 
-            // ① 队列播放：即使选了单曲循环，也要往下走（队列恒顺序）
-            e.playingIdle = false;
-            e.queue.clear(); e.queue.current = null; e.queue.history.length = 0;
-            e.queue.push({ source: 'local', id: '__selftest_b__', name: '自检曲B', title: '自检曲B' },
-              { uid: 'q', uname: '自检', isAnchor: true }, { force: true });
-            e.setPlayMode('repeat-one');
-            const queueRuns = await e.next();
-            const queueMoved = !(queueRuns && queueRuns.repeat === true);
+              // ① 点歌队列在播 + 单曲循环：停在当前这首，待播队列原样不动
+              e.playingIdle = false; e.playingFromQueue = true; e.playingOrdered = false;
+              e.queue.items = []; e.queue.current = curItem; e.queue.history.length = 0;
+              e.queue.push(fakeB, { uid: 'q', uname: '自检', isAnchor: true }, { force: true });
+              e.setPlayMode('repeat-one');
+              const queueRuns = await e.next();
+              const queueRepeat = !!(queueRuns && queueRuns.repeat === true)
+                && e.queue.items.length === 1 && e.queue.current === curItem;
 
-            // ② 队列之外的播放：单曲循环应重播当前曲
-            e.queue.clear(); e.queue.current = null; e.queue.history.length = 0;
-            e.track = fake; e.trackMeta = { requester: { uid: 'idle', uname: '闲时歌单' } };
-            e.playingIdle = true;
-            const r = await e.next();
-            const okRepeat = !!(r && r.repeat === true && e.track === fake);
+              // ② 同一队列顺序播放：取走队首，待播清空
+              e.setPlayMode('order');
+              const queueNext = await e.next();
+              const queueMoved = !!(queueNext && queueNext.song === fakeB) && e.queue.items.length === 0;
 
-            e.setPlayMode(save.mode || 'order');
-            e.track = save.track; e.trackMeta = save.meta;
-            e.playingIdle = save.playingIdle;
-            if (e.config.idle) e.config.idle.enabled = save.idle;
-            // 队列原样放回（顺序、在放项、去重历史一个都不能少）
-            e.queue.items = save.queue.items;
-            e.queue.current = save.queue.current;
-            e.queue.history = save.queue.history;
-            return {
-              ok: queueMoved && okRepeat,
-              detail: `队列忽略单曲循环=${queueMoved}；队列之外生效=${okRepeat}`,
-            };
+              // ③ 闲时/已保存歌单：单曲循环同样重播当前曲
+              e.queue.clear(); e.queue.current = null; e.queue.history.length = 0;
+              e.track = fake; e.trackMeta = { requester: { uid: 'idle', uname: '闲时歌单' } };
+              e.playingIdle = true; e.playingFromQueue = false; e.playingOrdered = false;
+              e.setPlayMode('repeat-one');
+              const r = await e.next();
+              const okRepeat = !!(r && r.repeat === true && e.track === fake);
+
+              e.setPlayMode(save.mode || 'order');
+              e.track = save.track; e.trackMeta = save.meta;
+              e.playingIdle = save.playingIdle; e.playingFromQueue = save.playingFromQueue; e.playingOrdered = save.playingOrdered;
+              e._manualSource = save.manualSource; e._playSeq = save.playSeq; e._playIdx = save.playIdx; e._playSeqSig = save.playSeqSig;
+              e._idleSeq = save.idleSeq; e._idleIdx = save.idleIdx; e._idleSeqSig = save.idleSeqSig;
+              e._suspended = save.suspended;
+              e.history = save.history; e.recentPlayed = save.recent; e.stats.played = save.played;
+              if (e.config.idle) e.config.idle.enabled = save.idle;
+              // 队列原样放回（顺序、在放项、去重历史一个都不能少）
+              e.queue.items = save.queue.items;
+              e.queue.current = save.queue.current;
+              e.queue.history = save.queue.history;
+              return {
+                ok: queueRepeat && queueMoved && okRepeat,
+                detail: `点歌队列单曲循环停当前且待播不动=${queueRepeat}；顺序模式取队首=${queueMoved}；闲时单曲循环=${okRepeat}`,
+              };
+            } finally {
+              e.load = origLoad;
+            }
           } },
           { id: 'skipOwner', name: '切歌权限：本人可切、他人不可', run: async () => {
             const save = { track: e.track, meta: e.trackMeta, idle: e.config.idle && e.config.idle.enabled };
@@ -1175,6 +1200,9 @@ class SelfTest {
             e.track = fake; e.trackMeta = { requester: { uid: 'owner-1', uname: '点歌人' } };
             const deny = await e.skip({ uid: 'other-2', uname: '路人' });
             const allow = await e.skip({ uid: 'owner-1', uname: '点歌人' });
+            // 本人切歌成功后 next() 已把这首切走（空队列 → 空场）；本机放行校验需要一首在播曲，
+            // 否则会先命中 vacant 门槛。断言不变，仅把测试曲重新摆回当前播放位。
+            e.track = fake; e.trackMeta = { requester: { uid: 'owner-1', uname: '点歌人' } };
             const local = await e.skip({ uname: '控制台' }, { local: true });
             e.track = save.track; e.trackMeta = save.meta;
             if (e.config.idle) e.config.idle.enabled = save.idle;
@@ -1255,22 +1283,16 @@ class SelfTest {
               got = g && /已收录曲目.*空/.test(g.msg || '') ? '列表为空要给出同步错误' : `实际=${JSON.stringify(g)}`;
             } else {
               /**
-               * 2026-09-26 定的规则：**直播中的手动选曲仅限闲时**。
-               *   · 正在播观众点的歌（`track` 有值且不是闲时）→ 拒绝（点歌优先，别被抢播）
-               *   · 其余（未直播 / 闲时歌单在播 / 什么都没在播）→ 放行
-               * 断言必须**跟着当前运行状态走** —— 写死"一定放行"会在真机处于
-               * "直播中且正在播点歌队列"时误报。
+               * 2026-12-27 起：直播中的手动播放 = 点歌（加入待播放队列），
+               * 任何状态都放行；列表为空与否由上面的分支检查。
                */
-              const shouldBlock = e.streaming && e.track && !e.playingIdle;
-              want = shouldBlock ? '直播中且正在播点歌队列 → 应拒绝（点歌优先）' : '应放行（未直播 / 闲时 / 空闲）';
-              got = shouldBlock
-                ? (g && /点歌/.test(g.msg || '') ? want : `实际=${JSON.stringify(g)}`)
-                : (g === null ? want : `实际=${JSON.stringify(g)}`);
+              want = '列表非空 → 应放行（直播中改为入队点歌，不再拒绝）';
+              got = g === null ? want : `实际=${JSON.stringify(g)}`;
             }
             // 回执必须带上 from/total（这条 ack 只有"列表非空"时才走得到，
             // 测试里不能往用户的已保存列表塞歌，所以用源码断言锁住这个契约）
             const src = fs.readFileSync(path.join(__dirname, 'commands.js'), 'utf8');
-            const carries = /fireAndForget\(p,\s*cmd,\s*'已开始播放',\s*\{[^}]*\bfrom\b[^}]*\btotal\b[^}]*\}/.test(src);
+            const carries = /fireAndForget\(p,\s*cmd,\s*[^,]+,\s*\{[^}]*\bfrom\b[^}]*\btotal\b[^}]*\}/.test(src);
             const usesGuard = /playSavedGuard/.test(src);
             return {
               ok: want === got && carries && usesGuard,
