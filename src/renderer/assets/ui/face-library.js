@@ -114,7 +114,7 @@
 
       // 手动配词（本地曲写旁车 .lrc；在线曲写缓存）
       if (window.__nekofmPickLyricFile) {
-        acts.push({ btn: actBtn('配词', '选一个 .lrc 文件，手动配给这一首（不用自己找缓存文件改名）', () => {
+        acts.push({ btn: actBtn('配词', '可同时选主歌词 .lrc 和译文 .trans.lrc，手动配给这一首（不用自己找缓存文件改名）', () => {
           window.__nekofmPickLyricFile({ song: it.song, name: it.name || '' });
         }) });
       }

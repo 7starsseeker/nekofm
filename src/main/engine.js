@@ -5642,21 +5642,91 @@ class Engine extends EventEmitter {
    * @returns {{ok:boolean, key?:string|null, lines?:number, applied?:boolean,
    *            unbanned?:boolean, where?:string, msg?:string}}
    */
-  lyricBind({ key = null, song = null, text = '', filename = '', name: givenName = '' } = {}) {
+  lyricBind({
+    key = null, song = null, text = '', filename = '',
+    tlyric = '', transFilename = '',
+    files = [],
+    name: givenName = '',
+  } = {}) {
+    /**
+     * 收集用户选中的歌词文件（2026-12-28：手动配词支持同时选主歌词 + 译文）。
+     *
+     * 与本地自动匹配读取的旁车命名约定一致：
+     *   <base>.lrc        主歌词
+     *   <base>.trans.lrc  译文
+     * 新协议走 `files: [{name, text}]`；旧的单文件 `text/filename`
+     * （以及 `tlyric/transFilename`）继续兼容。
+     */
+    const picked = [];
+    if (Array.isArray(files) && files.length) {
+      for (const f of files) {
+        if (!f) continue;
+        picked.push({ name: String(f.name || ''), text: String(f.text == null ? '' : f.text) });
+      }
+    } else {
+      if (String(text == null ? '' : text).trim()) picked.push({ name: String(filename || ''), text: String(text) });
+      if (String(tlyric == null ? '' : tlyric).trim()) picked.push({ name: String(transFilename || 'translation.trans.lrc'), text: String(tlyric) });
+    }
+    if (!picked.length) return { ok: false, msg: '文件是空的' };
+
     // BOM 必须剥掉，否则第一行的时间标签匹配不上（`\uFEFF[00:12.34]`）
-    const raw = String(text == null ? '' : text).replace(/^\uFEFF/, '');
-    if (!raw.trim()) return { ok: false, msg: '文件是空的' };
+    const stripBom = (s) => String(s == null ? '' : s).replace(/^\uFEFF/, '');
+
+    /**
+     * 是否为译文文件：按本地旁车约定 `<base>.trans.lrc` 判断
+     * （也接受 `.translation` / `_trans` / `-trans` 后缀；只在一次选了多个文件时启用，
+     * 单选任何文件都按主歌词处理，保持旧行为）。
+     */
+    const isTransName = (fn) => {
+      const base = String(fn || '').replace(/^.*[\\/]/, '').replace(/\.[^.]+$/, '');
+      return /[._\-\s]trans(?:lation)?$/i.test(base);
+    };
+
+    let mainFile = null;
+    let transFile = null;
+    if (picked.length === 1) {
+      mainFile = picked[0];
+    } else {
+      const mains = picked.filter((f) => !isTransName(f.name));
+      const trans = picked.filter((f) => isTransName(f.name));
+      if (!mains.length) return { ok: false, msg: '只选中了译文文件（.trans.lrc），还需要选主歌词文件（.lrc）' };
+      if (mains.length > 1) return { ok: false, msg: `一次只能配一份主歌词（选中了 ${mains.length} 个）；译文文件请以 .trans.lrc 结尾` };
+      if (trans.length > 1) return { ok: false, msg: `一次只能配一份译文（选中了 ${trans.length} 个 .trans 文件）` };
+      mainFile = mains[0];
+      transFile = trans[0] || null;
+    }
+
+    const raw = stripBom(mainFile.text);
+    if (!raw.trim()) return { ok: false, msg: transFile ? '主歌词文件是空的' : '文件是空的' };
 
     // 曲目名只用来做提示文案和落盘的 meta.name：界面已经知道行上的曲名，
     // 从已缓存列表配词时传进来，比用文件名（`BV1LD42137kt`）像样得多
     const name = (song && (song.name || song.title))
       || String(givenName || '').trim()
-      || filename.replace(/\.[^.]+$/, '')
+      || String(mainFile.name || '').replace(/\.[^.]+$/, '')
       || key || '这首';
     // 用户手上的歌词千奇百怪：SRT、`[起 - 止]` 区间、标准 LRC 都得吃下来，
     // 先归一成 LRC 再交给同一条解析链（auto 匹配那条路不受影响）
     const coerced = coerceLyricText(raw);
-    const timeline = buildTimeline({ lrc: coerced.lrc, tlyric: coerced.tlyric || undefined });
+    // 译文文件：同样先归一成 LRC；显式选了译文文件就以它为准，否则沿用主文件自带的译文（双语 SRT）
+    let explicitTrans = '';
+    if (transFile) {
+      const transRaw = stripBom(transFile.text);
+      if (!transRaw.trim()) return { ok: false, msg: '译文文件是空的' };
+      const tc = coerceLyricText(transRaw);
+      const tLines = (buildTimeline({ lrc: tc.lrc }).lines || []).length;
+      if (!tLines) {
+        return {
+          ok: false,
+          msg: '译文文件没解析出带时间轴的歌词行 —— 支持 LRC（`[mm:ss.xx]` 行首标签）和 SRT（`00:00:01,550 --> ...`）',
+        };
+      }
+      explicitTrans = tc.lrc;
+    }
+    const timeline = buildTimeline({
+      lrc: coerced.lrc,
+      tlyric: explicitTrans || coerced.tlyric || undefined,
+    });
     const lines = (timeline && timeline.lines) || [];
     if (!lines.length) {
       /**
@@ -5668,6 +5738,10 @@ class Engine extends EventEmitter {
         ok: false,
         msg: '没解析出带时间轴的歌词行 —— 支持 LRC（`[mm:ss.xx]` 行首标签）和 SRT（`00:00:01,550 --> ...`）；纯文本歌词配上去等于没配',
       };
+    }
+    const transLines = lines.filter((l) => String((l && l.trans) || '').trim()).length;
+    if (transFile && transLines === 0) {
+      return { ok: false, msg: '译文与主歌词的时间戳没有对上（容差 0.35s），一行都没匹配上，已取消写入' };
     }
 
     // ---- 1) 落盘
@@ -5717,11 +5791,11 @@ class Engine extends EventEmitter {
     }
 
     this.notify('info',
-      `《${name}》已配上手动词：${lines.length} 行`
+      `《${name}》已配上手动词：${lines.length} 行${transLines ? `（含译文 ${transLines} 行）` : ''}`
       + (unbanned ? '（同时解除了它的自动匹配禁令）' : '')
       + (cur ? '，正在播的这首已经换上' : '，下次播到这首时生效'));
     this.emit('change');
-    return { ok: true, key: key || null, lines: lines.length, applied: cur, unbanned, where };
+    return { ok: true, key: key || null, lines: lines.length, transLines, applied: cur, unbanned, where };
   }
 
   // ================================================ 单曲缓存管理（2026-09-26）

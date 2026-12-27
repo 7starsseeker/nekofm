@@ -486,6 +486,8 @@ function createCommandHandler({ engine, saveConfig = () => {}, hooks = {}, onCon
           key: cmd.key || null, song: cmd.song || null,
           name: cmd.name || '',
           text: cmd.text || '', filename: cmd.filename || '',
+          tlyric: cmd.tlyric || '', transFilename: cmd.transFilename || '',
+          files: Array.isArray(cmd.files) ? cmd.files : [],
         });
         if (r && r.unbanned) saveConfig(engine.config);
         return r;

@@ -1257,7 +1257,7 @@
           <span class="nm">${m.name || m.key}</span>
           <span class="by">${m.artist || ''}</span>
           <span class="by">${m.mb} MB</span>
-          <button title="选一个 .lrc 文件，手动配给这一条（不用再自己找缓存文件改名）"
+          <button title="手动配给这一条：可同时选主歌词 .lrc 和译文 .trans.lrc"
                   @click=${() => pickLyricFile({ key: m.key, name: m.name })}>配词</button>
           <button title="删除这一条缓存（音频 + 对应歌词）"
                   @click=${() => dropCacheKey(m.key)}>删</button>
@@ -1316,7 +1316,8 @@
   }
 
   /**
-   * 手动配词（2026-11-13，用户要求）：点一下 → 选 `.lrc` → 这一首就用这份词。
+   * 手动配词（2026-11-13，用户要求；2026-12-28 支持多选主歌词 + 译文）：
+   * 点一下 → 选 `.lrc`（可同时选 `.trans.lrc` 译文）→ 这一首就用这份词。
    *
    * 为什么用 `<input type="file">` 而不是主进程的 `dialog.showOpenDialog`：
    *   · 这套界面同时也跑在 headless（纯 Node，没有 Electron dialog）里；
@@ -1338,24 +1339,28 @@
     if (lyricFileInput && lyricFileInput.isConnected) return lyricFileInput;
     const inp = document.createElement('input');
     inp.type = 'file';
+    // 多选：主歌词 + 译文（按文件名 .trans.lrc 区分，与本地旁车命名约定一致）
+    inp.multiple = true;
     // 只做提示，不做拦截：有些 lrc 的文件名后缀千奇百怪，accept 只是让对话框先过滤
     inp.accept = '.lrc,.txt,text/plain';
     inp.style.display = 'none';
     inp.addEventListener('change', async () => {
-      const f = inp.files && inp.files[0];
+      const picked = Array.from(inp.files || []);
       const target = lyricBindTarget;
       lyricBindTarget = null;
       inp.value = '';          // 清掉，否则"再选同一个文件"不会触发 change
       // 这两条早退原来是静默 return —— 2026-11-13 用户实测打包版：「点配词 → 选文件 →
       // 什么都没发生，日志也没有一行」。静默失败让人只能猜，先留痕再判断。
-      report(`配词：选中 ${f ? f.name : '(没有文件)'}；目标 ${target ? (target.key || (target.song && target.song.name) || '有') : '(丢失)'}`);
-      if (!f || !target) {
-        toast(false, !f ? '没拿到文件（对话框被取消，或系统没把文件交回来）' : '没记住是哪一首，请重新点「配词」');
+      report(`配词：选中 ${picked.length ? picked.map((f) => f.name).join(' + ') : '(没有文件)'}；目标 ${target ? (target.key || (target.song && target.song.name) || '有') : '(丢失)'}`);
+      if (!picked.length || !target) {
+        toast(false, !picked.length ? '没拿到文件（对话框被取消，或系统没把文件交回来）' : '没记住是哪一首，请重新点「配词」');
         return;
       }
-      let text = '';
+      const files = [];
       try {
-        text = decodeLrcBytes(await f.arrayBuffer());
+        for (const f of picked) {
+          files.push({ name: f.name || '', text: decodeLrcBytes(await f.arrayBuffer()) });
+        }
       } catch (e) {
         toast(false, '读取歌词文件失败：' + (e && e.message ? e.message : e));
         return;
@@ -1367,8 +1372,7 @@
           key: target.key || null,
           song: target.song || null,
           name: target.name || '',
-          text,
-          filename: f.name || '',
+          files,
         });
       } catch (e) {
         const m = e && e.message ? e.message : e;
@@ -1378,7 +1382,7 @@
       }
       const d = (r && r.result) || {};
       if (d.ok) {
-        toast(true, `已配词：${d.lines} 行${d.applied ? '（正在播的这首已换上）' : ''}`);
+        toast(true, `已配词：${d.lines} 行${d.transLines ? `（含译文 ${d.transLines} 行）` : ''}${d.applied ? '（正在播的这首已换上）' : ''}`);
         // 列表里的"歌词"那半要跟着变（缓存列表 + 曲库/已播放/已保存的角标）
         refreshCacheList(lastCacheView ? lastCacheView.showAll : false);
         if (window.__nekofmRefreshLists) { try { window.__nekofmRefreshLists(); } catch { /* 各面自己会重画 */ } }
@@ -1639,7 +1643,7 @@
             if (r && r.ok && d.ok !== false) toast(true, `已入队：${t.name}`);
             else toast(false, `《${t.name}》入队失败：${d.msg || (r && r.error) || '未知原因'}`);
           }}>入队</button>
-          <button title="选一个 .lrc 文件，手动配给这一首（本地曲写到音频旁的旁车歌词）"
+          <button title="手动配给这一首：可同时选主歌词 .lrc 和译文 .trans.lrc（本地曲写到音频旁的旁车歌词）"
                   @click=${() => {
                     /* 本地曲的歌词只能靠旁车文件 —— 自动匹配够不到它，这个是主要入口。
                        跨 IIFE：pickLyricFile 在下方那个闭包里，只能走 window（同 __nekofmRefreshLists）。 */

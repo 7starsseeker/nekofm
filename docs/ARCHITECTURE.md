@@ -176,6 +176,12 @@ src/
 - **非直播点歌现场恢复**：`_preemptForOrder` 在 `!streaming` 时调用 `_suspendLocalPlayback()`，保存来源 `src`、实际行走序列 / 游标、被打断曲目与 `position`；`next()` 在队列无待播项时消费一次 `_suspended`，`_resumeSuspended()` 优先回原顺序里的同一首带 `resumeAt` 重新 `load`；来源列表或模式改变则按新列表定位到下一首可播曲继续，失效则走原流程。主动另播其它本地来源会清除旧现场。非直播 idle / 手动随机有 `_pendingSavedEntry` 入口逻辑处理跨来源接管。
 - **记账、状态与封面修复**：队列曲在真正被切走前由 `_rememberHistory(wasIdle)` 记入「已播放」；闲时 / 手动歌单曲只进 `recentPlayed`，`_pendingSavedEntry` 首曲与原地重播不重复记。`state.pending` 额外含 `repeatOne`；播放器 load / state 增加 `resumeAt` 与 `vacant`（无在播、无待播、无挂起现场时禁用上一首 / 下一首，播放 / 暂停从已收录等概率随机起播，直播中转为点歌入队）。封面侧 `coverUrlFor` 解旧 `/stream/img?url=` 嵌套再按当前 `serverBase` 重建，网易云旧坏封面映射落盘只补缺项；`control.js` 仅在封面地址变化时赋 `src` 并在 load / error 清状态。
 
+### 手动配词与多语言译文（0.9.3）
+
+- **输入协议**：`engine.lyricBind` 接受 `files: [{ name, text }]`（旧 `text` / `filename` / `tlyric` / `transFilename` 仍兼容，`commands.js` 转发 `files`）。`control.js` 的文件选择设置 `multiple`，读入全部选中文件（`decodeLrcBytes` 解码后）一次提交。
+- **主歌词 / 译文拆分**：`isTransName` 取去路径、去最后扩展名后的文件名，匹配 `/[._\-\s]trans(?:lation)?$/i` 判为译文（对应本地旁车 `<base>.trans.lrc`）；其余为主歌词。单选时任何文件都按主歌词处理，保持旧行为；多选时仅接受「一份主歌词 + 最多一份译文」，否则返回明确错误。
+- **解析与校验**：主歌词与译文都先经 `coerceLyricText` 归一（LRC / SRT / 区间导出文本）再交给 `buildTimeline({ lrc, tlyric })`，译文按时间戳（±0.35 秒容差）并入 `timeline.lines[].trans`。只选译文、多份主歌词或多份译文、主/译文为空、译文无带时间轴行、译文与主歌词零匹配都会在写入前失败。写入前先校验、后落盘：本地 `local.saveLyrics(..., { enabled: true, overwrite: true })` 写 `<base>.lrc` 与 `<base>.trans.lrc`（旧文件备份逻辑不变），在线 `cache.putLyrics(k, timeline, { name, source: 'manual' })`；返回值与成功提示带 `transLines`，正在播的曲目立即换用新时间轴并解除该曲自动匹配禁令。
+
 ### 声音处理链（VoiceFox 借鉴）
 
 - `assets/ui/audio-fx.js` 是纯规则：5 段均衡器（lowshelf 80Hz / peaking 250Hz、1kHz、4kHz / highshelf 12kHz，增益 ±12dB 步进 0.5dB）、淡入淡出（0–3000ms，默认淡入 250 / 淡出 180）与静态响度归一化（只读曲目真实 ReplayGain/LUFS 标签，目标参考 −16 LUFS，增益限制 −15…+6dB 并做峰值保护；无标签保持 0dB）。`normalizeAudioFx` 把任意输入收敛成合法配置；`TokenGuard` 让旧淡出令牌失效后不能再改新曲增益。
