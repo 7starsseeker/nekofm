@@ -242,12 +242,23 @@ src/
 推送时间轴，长播必然漂移。链路是：播放器 10Hz 上报 → SSE 广播 → 叠加层用
 `requestAnimationFrame` 插值补间。
 
-不过播放核心（`src/renderer/assets/player.js`）会**单向**向系统媒体会话发布
-元数据，供 Smooth 等读取 Windows SMTC 的任务栏工具显示：收到 `state` 广播时，
-把 `nowPlaying` 的 `name` / `artistText` / `album` / `cover` 写入
-`navigator.mediaSession.metadata`（按内容去重，10Hz 广播不会反复重建）。
-封面沿用引擎的 `coverUrlFor`：网易云为远端直链，B站与本地为同源代理地址。
-播放 / 暂停状态、时长与进度由 Chromium 依据 `<audio>` 元素自动上报，
+不过播放核心（`src/renderer/assets/player.js`）会向系统媒体会话发布元数据并
+注册动作处理器，供 Smooth 等读取 Windows SMTC 的任务栏工具显示与控制：
+
+- 收到 `state` 广播时，把 `nowPlaying` 的 `name` / `artistText` / `album` /
+  `cover` 写入 `navigator.mediaSession.metadata`（按内容去重，10Hz 广播不会
+  反复重建）。封面沿用引擎的 `coverUrlFor`：网易云为远端直链，B站与本地为
+  同源代理地址。
+- 启动时注册 `previoustrack` / `nexttrack`：分别向 `/api/command` 发送
+  `prev` / `skip`，复用引擎既有切歌链路（与界面按钮完全相同）。不注册这两个
+  处理器时 Chromium 不会把切歌按钮开放给 SMTC。
+- 注册 `seekto` / `seekbackward` / `seekforward`：直接写
+  `<audio>.currentTime`（按 `duration` 夹取，直播流 `Infinity` 只做下限保护），
+  随后 5Hz 进度上报会把新位置同步回引擎。
+- `play` / `pause` 仍交给 Chromium 按 `<audio>` 元素默认处理（元素事件本来就会
+  上报引擎），不重复接管。系统媒体会话没有应用音量接口，音量仍走应用内 /
+  系统混音器。
+
 歌词与进度链路不受影响。
 
 `src/shared/lyric-sync.js` 被主进程与渲染层**共用**，就是为了保证两边算出的

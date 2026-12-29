@@ -99,6 +99,48 @@
    */
   const mediaSession = navigator.mediaSession || null;
   let mediaKey = null;
+
+  /**
+   * 系统媒体中心动作处理器（2026-12-29）：
+   * Chromium 只有在页面为各动作注册了处理器后，才会把对应按钮开放给
+   * 系统媒体中心（Smooth 等读取的 Windows SMTC）。
+   *   · previoustrack / nexttrack：转发给引擎已有的 prev / skip 指令 ——
+   *     与界面上按「上一首 / 下一首」走同一条链路（skip 由 commands.js 以
+   *     local:true 放行）。不注册时媒体卡片里只有播放/暂停而没有切歌按钮。
+   *   · seekto / seekbackward / seekforward：直接写 <audio>.currentTime，
+   *     随后 5Hz 进度上报会把新位置同步回引擎；直播流 duration 为 Infinity
+   *     时只做下限保护。
+   *   · play / pause 继续由 Chromium 按 <audio> 元素自动处理（audio 的
+   *     pause/playing 事件本来就会上报引擎），不重复接管，避免系统按钮多绕一跳。
+   */
+  function bindMediaActions() {
+    if (!mediaSession || typeof mediaSession.setActionHandler !== 'function') return;
+    const clampSeek = (t) => {
+      const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+      const pos = Number(t);
+      if (!Number.isFinite(pos)) return null;
+      return Math.max(0, d ? Math.min(d, pos) : pos);
+    };
+    const seekBy = (delta) => {
+      if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
+      const pos = clampSeek((audio.currentTime || 0) + delta);
+      if (pos != null) audio.currentTime = pos;
+    };
+    const handlers = {
+      previoustrack: () => post({ action: 'prev' }),
+      nexttrack: () => post({ action: 'skip' }),
+      seekto: (d) => {
+        const pos = clampSeek(d && d.seekTime);
+        if (pos != null) audio.currentTime = pos;
+      },
+      seekbackward: (d) => seekBy(-((d && d.seekOffset) || 10)),
+      seekforward: (d) => seekBy((d && d.seekOffset) || 10),
+    };
+    for (const [action, handler] of Object.entries(handlers)) {
+      try { mediaSession.setActionHandler(action, handler); } catch (e) { /* 环境不支持该动作：保持 Chromium 默认 */ }
+    }
+  }
+
   function syncMediaSession(np) {
     if (!mediaSession) return;
     const hasTrack = !!(np && np.name);
@@ -839,6 +881,7 @@
 
   // ------------------------------------------------------------------ 启动
   initGraph();              // 必须在首次 play 之前：crossorigin 要赶在载入媒体之前设好
+  bindMediaActions();       // SMTC 上一首/下一首按钮：启动即注册，按钮才出现在媒体卡片上
   audio.volume = 1;         // element 永远满幅 —— 用户音量由图里的 volGain 负责
   paintVolume();
   paintAudioFxDebug();
