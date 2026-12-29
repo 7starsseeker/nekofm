@@ -87,6 +87,36 @@
     post({ action: 'playerStatus', status: st, duration: audio.duration || 0, error: err || '', seq: S.loadSeq });
   }
 
+  // ------------------------------------------------- 系统媒体控制（SMTC）
+  /**
+   * Windows 任务栏媒体卡片（Smooth 等读的是 SMTC）。
+   * 页面不设置 navigator.mediaSession.metadata 时，Chromium 只把页面 <title>
+   * 「NekoFM 播放核心」当歌名，艺术家/专辑/封面为空；时长和进度来自 <audio>
+   * 元素本身，所以一直是对的。
+   * 这里把 engine 的 nowPlaying 视图（名字/艺术家/专辑/封面已按各音源统一，
+   * 且封面已过 coverUrlFor：B站与本地走同源代理）同步给系统。
+   * state 是 10Hz 广播，只在内容变化时重建 MediaMetadata。
+   */
+  const mediaSession = navigator.mediaSession || null;
+  let mediaKey = null;
+  function syncMediaSession(np) {
+    if (!mediaSession) return;
+    const hasTrack = !!(np && np.name);
+    const key = JSON.stringify(hasTrack ? [np.name, np.artistText || '', np.album || '', np.cover || ''] : []);
+    if (key === mediaKey) return;
+    mediaKey = key;
+    try {
+      mediaSession.metadata = hasTrack
+        ? new MediaMetadata({
+          title: np.name,
+          artist: np.artistText || '',
+          album: np.album || '',
+          artwork: np.cover ? [{ src: np.cover }] : [],
+        })
+        : null;
+    } catch (e) { /* 环境不支持 MediaMetadata：保持 Chromium 默认行为 */ }
+  }
+
   // ============================================================ 音频图与动态音量
   /**
    * 为什么要给 <audio> 建 Web Audio 图（2026-10-13 实测，证据见
@@ -736,6 +766,7 @@
       try { m = JSON.parse(ev.data); } catch { return; }
       if (m.type === 'state') {
         S.track = m.track;
+        syncMediaSession(m.nowPlaying);
         // 首次拿到状态时恢复用户选好的输出设备（只做一次）
         if (m.player && (m.player.deviceId || m.player.deviceLabel)) {
           requestRestore(m.player.deviceId, m.player.deviceLabel);

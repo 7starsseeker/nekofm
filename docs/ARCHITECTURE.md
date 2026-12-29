@@ -242,6 +242,14 @@ src/
 推送时间轴，长播必然漂移。链路是：播放器 10Hz 上报 → SSE 广播 → 叠加层用
 `requestAnimationFrame` 插值补间。
 
+不过播放核心（`src/renderer/assets/player.js`）会**单向**向系统媒体会话发布
+元数据，供 Smooth 等读取 Windows SMTC 的任务栏工具显示：收到 `state` 广播时，
+把 `nowPlaying` 的 `name` / `artistText` / `album` / `cover` 写入
+`navigator.mediaSession.metadata`（按内容去重，10Hz 广播不会反复重建）。
+封面沿用引擎的 `coverUrlFor`：网易云为远端直链，B站与本地为同源代理地址。
+播放 / 暂停状态、时长与进度由 Chromium 依据 `<audio>` 元素自动上报，
+歌词与进度链路不受影响。
+
 `src/shared/lyric-sync.js` 被主进程与渲染层**共用**，就是为了保证两边算出的
 "当前该显示哪一行/哪个字"完全一致。
 
