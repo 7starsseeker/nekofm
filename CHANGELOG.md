@@ -11,11 +11,11 @@
 
 ### 新增
 
-- **任务栏媒体卡片（Smooth 等读取的 Windows SMTC）支持快捷控制**：播放核心此前只写入元数据，没有为系统媒体会话注册动作处理器，所以媒体卡片里只有播放 / 暂停而没有上一首 / 下一首。现在启动时为 `previoustrack` / `nexttrack` 注册处理器，分别转发给引擎既有的 `prev` / `skip` 指令（与界面按钮同一条链路）；同时注册 `seekto` / `seekbackward` / `seekforward`，直接写 `<audio>.currentTime` 并在边界内夹取，让媒体卡片可以拖动 / 快进退进度（快进退默认 10 秒）。`play` / `pause` 继续由 Chromium 按 `<audio>` 元素自动处理，未改动播放状态逻辑；音量仍不经过媒体会话。
-
-### 修复
-
-- **任务栏媒体卡片（Smooth 等读取的 Windows SMTC）缺少歌名、艺术家与封面**：播放核心此前没有设置 `navigator.mediaSession.metadata`，Chromium 只把页面标题「NekoFM 播放核心」当作歌名，艺术家、专辑与封面为空；时长和进度来自 `<audio>` 元素本身，所以一直正确。现在收到状态广播时把引擎统一好的 `nowPlaying`（歌名、艺术家、专辑、封面）同步给系统媒体会话，内容变化时才重建元数据；封面沿用各音源既有的 `coverUrlFor`（网易云直链，B站 / 本地走同源代理）。播放与暂停状态仍由 Chromium 按音频元素自动上报，未改动播放状态逻辑。
+- **任务栏媒体卡片（Smooth 等读取的 Windows SMTC）**：播放核心接入 Windows 系统媒体会话（`navigator.mediaSession`），Smooth 等读取 SMTC 的任务栏增强工具可显示完整的正在播放信息并快捷控制：
+  - **元数据**：收到状态广播时，把引擎统一好的 `nowPlaying`（歌名、艺术家、专辑、封面）写入 `mediaSession.metadata`，内容变化时才重建；封面沿用各音源既有的 `coverUrlFor`（网易云直链，B站 / 本地走同源代理）。
+  - **上一首 / 下一首**：启动时注册 `previoustrack` / `nexttrack`，分别转发给引擎既有的 `prev` / `skip` 指令（与界面按钮同一条链路）。
+  - **进度控制**：注册 `seekto` / `seekbackward` / `seekforward`，直接写 `<audio>.currentTime` 并按总时长夹取（直播流 `Infinity` 只做下限保护），快进退默认 10 秒。
+  - 播放 / 暂停状态、时长与进度仍由 Chromium 依据 `<audio>` 元素自动上报，歌词与进度链路不依赖 SMTC；音量仍走应用内 / 系统混音器（媒体会话没有应用音量接口）。
 
 ### 变更
 
